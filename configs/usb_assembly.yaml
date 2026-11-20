@@ -194,7 +194,32 @@ assembly:
   visual_target:
     half_turn_from_recorded: true   # the estimate's half turn about the socket's axis: the recorded target's
   target_source: pose6d
-  insertion_mode: engage         # the only one: 'rl' is the BNC's policy, 'estimate' needs this plug's contact map
+  insertion_mode: engage         # or rl (a trained policy: rl_usb below; apps/usb_assembly_rl sets it); 'estimate'
+                                 # needs this plug's contact map
+  # ---- THE TRAINED USB-A POLICIES (insertion_mode: rl; skills/rl_usb_insertion.py; docs/RL_test_campaign.md) -----
+  # Exported from sim/checkpoints/usb/<V> by sim/scripts/newton_usb_export_npz.py --all (gitignored, made locally).
+  # apps/usb_assembly_rl --variant V sets the policy and the grasp it was trained with.
+  rl_usb:
+    policy: policies/usb_D2.npz  # configs/-relative
+    in_hand: frozen              # frozen: the in-hand estimate before the insertion, held; tracked: the online 6D
+    in_hand_window_s: 1.0        # tracked: the medoid of the estimates this recent
+    start_scale: 1.0             # the start: start_height + start_clear x this above the socket (sim: x the error scale)
+    socket_offset_mm: [0.0, 0.0, 0.0]    # an INJECTED socket error (rung R3), in the sim socket's axes
+    socket_offset_deg: [0.0, 0.0, 0.0]
+    max_s: null                  # null: the variant's training episode (25 s; D2 40 s)
+    guard_force_n: 10.0          # the measured force that ends the run (the cable policies' cap is 5 N of spring pull)
+    box_mm: 5.0                  # ends the run when the believed plug is this far outside the policy's own box
+    # SEATED, from the arm alone: this far below the touch of the probe that went in, held hold_s. 8 mm is a first
+    # guess (the plug's origin is ~11 mm above seated at a touch on the face): CALIBRATE with
+    # sim/scripts/newton_usb_deploy_check.py eval --variant V (its detector table) before trusting a verdict.
+    seated_advance_mm: 8.0
+    hold_s: 0.5
+    touch_n: 1.0                 # the first touch, for the policies without the peck search (A4, P1, P2)
+    wrench_torque: keep          # keep | zero: the torque inputs of the observation zeroed (D1, D2)
+    zero_action: false           # true: the controller alone (base push + peck search), the policy's action zero (V0)
+    log_obs: true                # rl_trace.csv carries every observation (replay in sim)
+    allow_other_grasp: false     # refuse a cable grasp that is not the sim's (usb_assembly.SIM_CABLE_GRASP)
+    # admittance: {}             # the sim's spring by default: 1e4 N/m, 10 N m/rad, mass [10 x3, 0.01 x3], damping 1
   engage_clock_deg: 0.0          # one way up: cavity to tongue
   connector_clocking:
     enabled: false

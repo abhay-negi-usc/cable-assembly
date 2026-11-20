@@ -77,9 +77,11 @@ def configure(cfg):
         ', the CAD fit for the views it refuses' if dict(rb).get('fallback_cad', True) else '')
         if dict(rb).get('enabled', False) else 'the CAD fit (pose6d.in_hand.rgb2d off)')
     mode = str(cfg.get_path('assembly.insertion_mode') or 'engage').strip().lower()
-    if mode != 'engage':
-        log.error("assembly.insertion_mode %r: this app runs 'engage' only ('rl' is the BNC's policy, 'estimate' "
-                  'needs a contact map of this plug).', mode)
+    if mode not in ('engage', 'rl'):
+        log.error("assembly.insertion_mode %r: this app runs 'engage' or 'rl' (the USB-A policies, assembly.rl_usb) "
+                  "-- 'estimate' needs a contact map of this plug.", mode)
+        return False
+    if mode == 'rl' and not rl_grasp_check(cfg):
         return False
     cp = dict(cfg.get('campaign') or {})
     n = int(cp.get('trials') or 1)
@@ -89,6 +91,34 @@ def configure(cfg):
                   'campaign.reset: manual -- you pull it out between trials.', n, reset)
         return False
     return True
+
+
+# THE SIM'S GRASP (newton_usb_cable/model.py: the fingertip point on the cable axis 25 mm of free cable + 20 mm of
+# the pads' hold behind the CAD junction, the fingers 20 deg to the plug's axis), as pickup.cable_grasp states it.
+SIM_CABLE_GRASP = {'distance_mm': 45.0, 'angle_deg': 20.0, 'z_mm': 0.0}
+SIM_CABLE_GRASP_TOL = {'distance_mm': 5.0, 'angle_deg': 5.0, 'z_mm': 2.0}
+
+
+def rl_grasp_check(cfg):
+    """insertion_mode rl: the policy's grasp is the bench's (docs/RL_test_campaign.md: the bench grips as the sim).
+    The policy file itself is read when the run builds (bnc_assembly: assembly.rl_usb); here only the cable grasp
+    numbers, which a cable policy was trained at. Off by more than SIM_CABLE_GRASP_TOL: refused, with the --set
+    that fixes it -- unless assembly.rl_usb.allow_other_grasp."""
+    rl = dict(cfg.get_path('assembly.rl_usb') or {})
+    cg = dict(cfg.get_path('pickup.cable_grasp') or {})
+    if not cg.get('enabled', False):
+        log.info('RL (USB): the overmold grasp (pickup.cable_grasp off) -- for the plug-held policies (P1, P2).')
+        return True
+    off = {k: float(cg.get(k, 0.0)) for k in SIM_CABLE_GRASP
+           if abs(float(cg.get(k, 0.0)) - SIM_CABLE_GRASP[k]) > SIM_CABLE_GRASP_TOL[k]}
+    if not off:
+        return True
+    fix = ' '.join(f'--set pickup.cable_grasp.{k}={v:g}' for k, v in SIM_CABLE_GRASP.items())
+    (log.warning if rl.get('allow_other_grasp') else log.error)(
+        'RL (USB): pickup.cable_grasp %s is not the grasp the cable policies were trained at (%s). %s', off,
+        SIM_CABLE_GRASP, 'Running anyway (assembly.rl_usb.allow_other_grasp).' if rl.get('allow_other_grasp')
+        else f'Set it: {fix}')
+    return bool(rl.get('allow_other_grasp'))
 
 
 def precheck(cfg):

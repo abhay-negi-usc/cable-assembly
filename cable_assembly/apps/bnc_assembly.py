@@ -1307,7 +1307,44 @@ def build_and_run(cfg, robot, camera, args, task=None):
     # engaged pose. The frame it rolls (T_base_tconn) is built where the target is loaded.
     eng_clock = np.radians(_num(a, 'engage_clock_deg', 0.0))
     rl_cfg, rl_policy = dict(a.get('rl_insertion') or {}), None
-    if ins_mode == 'rl':
+    usb_rl = ins_mode == 'rl' and P6.plug_part(cfg) == P6.USB
+    if usb_rl:
+        # THE USB-A POLICIES (skills/rl_usb_insertion.py, assembly.rl_usb; docs/RL_test_campaign.md): no clock --
+        # the plug goes in one way up, which the target frame already carries.
+        from ..skills import rl_usb_insertion as RUI
+        rl_cfg = dict(a.get('rl_usb') or {})
+        _pp = urconfig.resolve(cfg, os.path.expanduser(str(rl_cfg.get('policy', ''))))   # configs/-relative
+        try:
+            rl_policy = RUI.load_policy(_pp)
+        except (OSError, KeyError, ValueError) as exc:
+            log.error('assembly.rl_usb.policy %r: %s (export with sim/scripts/newton_usb_export_npz.py --all).',
+                      rl_cfg.get('policy'), exc)
+            return False
+        _e, _s = rl_policy.spec['env'], rl_policy.spec
+        _ih = str(rl_cfg.get('in_hand', 'frozen')).strip().lower()
+        if _ih not in ('frozen', 'tracked'):
+            log.error("assembly.rl_usb.in_hand %r must be 'frozen' or 'tracked'.", rl_cfg.get('in_hand'))
+            return False
+        if _s['kind'] == 'usb_cable' and not bool((cfg.get_path('pickup.cable_grasp') or {}).get('enabled', False)):
+            log.error('assembly.rl_usb.policy %s is held by the CABLE in training, but pickup.cable_grasp is off.',
+                      _pp)
+            return False
+        if _s['kind'] == 'usb' and bool((cfg.get_path('pickup.cable_grasp') or {}).get('enabled', False)):
+            log.error('assembly.rl_usb.policy %s is held by the OVERMOLD in training: set pickup.cable_grasp.enabled '
+                      'false.', _pp)
+            return False
+        if rl_cfg.get('zero_action'):
+            log.warning('RL INSERTION (USB): assembly.rl_usb.zero_action -- THE CONTROLLER ALONE (base push + peck '
+                        'search); the policy is loaded for its constants only.')
+        log.info('RL INSERTION (USB): policy %s -- variant %s (%s, iteration %s%s); %s observation, history %d, '
+                 'peck search %s, caps %.0f N / %.2f N m, up to %.0f s; in hand %s; seated = %.1f mm of advance '
+                 'below the touch, held %.2f s; guard %.0f N.', _pp, _s.get('variant'), _s['kind'], _s.get('iteration'),
+                 ', env RECONSTRUCTED from the branch' if _s.get('reconstructed') else '', _e['obs_mode'],
+                 int(_e['history']), 'ON' if _e.get('search') and _s['kind'] == 'usb_cable' else 'off',
+                 float(_e['max_force']), float(_e['max_torque']), float(rl_cfg.get('max_s') or _e['episode_s']), _ih,
+                 float(rl_cfg.get('seated_advance_mm', 8.0)), float(rl_cfg.get('hold_s', 0.5)),
+                 float(rl_cfg.get('guard_force_n', 10.0)))
+    elif ins_mode == 'rl':
         from ..skills import rl_insertion as RLI
         _pp = urconfig.resolve(cfg, os.path.expanduser(str(rl_cfg.get('policy', ''))))   # configs/-relative
         try:
@@ -1359,9 +1396,9 @@ def build_and_run(cfg, robot, camera, args, task=None):
                       task.name, ', '.join(n for n, v in (('connector_clocking', cc_on), ('collar_clocking', cl_on),
                                                           ('disassembly', _dis_on)) if v))
             return False
-        if ins_mode != 'engage':
-            log.error("%s: assembly.insertion_mode must be 'engage' (got %r) -- 'rl' is the BNC's policy and "
-                      "'estimate' needs a contact map of this plug.", task.name, ins_mode)
+        if ins_mode != 'engage' and not usb_rl:
+            log.error("%s: assembly.insertion_mode must be 'engage' (got %r) -- 'rl' runs the BNC's or the USB-A's "
+                      "policies only, and 'estimate' needs a contact map of this plug.", task.name, ins_mode)
             return False
         if task.verify:
             log.info('%s: no clocking -- engaged, pushed home (assembly.engage.push_home %s), the latch tugged '
@@ -2891,6 +2928,8 @@ def build_and_run(cfg, robot, camera, args, task=None):
         arm goes from the stand-off straight down the target axis to where the policy starts -- the
         believed plug start_height above the socket, its axis on the socket's -- and the policy runs.
         Returns (status, info): 'seated' is the success, anything else a miss."""
+        if usb_rl:
+            return rl_usb_insertion()
         from ..skills import rl_insertion as RLI
         T_tool0_conn = robot.T_tool0_fingertip @ T_ftip_conn
         T_conn_sp = RLI.T_conn_simplug(T_junction_conn, P6.plug_part(cfg))
@@ -2934,6 +2973,95 @@ def build_and_run(cfg, robot, camera, args, task=None):
         if status == 'seated':
             _passed('RL INSERTION', '%.1f mm of advance after the first %.0f N push, held %.2f s' % (
                 info['advance_mm'], float(rl_cfg.get('touch_n', 5.0)), float(rl_cfg.get('hold_s', 0.5))), 'SEATED')
+        return status, info
+
+    def rl_usb_insertion():
+        """THE USB-A POLICY (skills/rl_usb_insertion.py, assembly.rl_usb; docs/RL_test_campaign.md): from the
+        stand-off down the socket's axis to where the sim starts its episodes -- the believed plug start_height (+
+        start_clear x start_scale) above the socket the policy believes in, turned as it -- then the policy, until
+        seated or a guard. The socket it believes in can be moved on purpose (socket_offset_mm / _deg, in the sim
+        socket's own axes: x across the plug's width, y across its thickness, z out of the receptacle). Returns
+        (status, info): 'seated' is the success."""
+        from ..skills import rl_usb_insertion as RUI
+        spec = rl_policy.spec
+        T_tool0_conn = robot.T_tool0_fingertip @ T_ftip_conn
+        T_conn_sp = RUI.T_conn_simplug(T_junction_conn, spec)
+        T_tool0_sp = T_tool0_conn @ T_conn_sp
+        S = T_base_tconn @ T_conn_sp
+        off_mm = np.asarray(rl_cfg.get('socket_offset_mm') or [0.0, 0.0, 0.0], dtype=float)
+        off_deg = np.asarray(rl_cfg.get('socket_offset_deg') or [0.0, 0.0, 0.0], dtype=float)
+        if np.any(off_mm) or np.any(off_deg):
+            S = S @ xyzrpy_to_matrix(off_mm / 1000.0, np.radians(off_deg))
+            log.warning('RL INSERTION (USB): the policy is given a socket MOVED by %s mm / %s deg (its own axes) -- '
+                        'an injected error (assembly.rl_usb.socket_offset_mm / _deg).', off_mm.tolist(), off_deg.tolist())
+        T_tool0_X = T_tool0_sp @ RUI.T_plug_X(spec)
+        d = inverse(robot.T_tool0_fingertip) @ T_tool0_X
+        log.info('RL INSERTION (USB): the policy\'s %s point is %.1f mm from the fingertip point (%s mm in the '
+                 'fingertip frame)%s.', 'hand' if spec['kind'] == 'usb_cable' else 'spring',
+                 1000.0 * np.linalg.norm(d[:3, 3]), np.round(1000.0 * d[:3, 3], 1).tolist(),
+                 ' -- the bench grasp is not the sim\'s (45 mm behind the junction, 20 deg, on the cable axis)'
+                 if spec['kind'] == 'usb_cable' and np.linalg.norm(d[:3, 3]) > 0.008 else '')
+        T_start = RUI.start_pose(spec, S, float(rl_cfg.get('start_scale', 1.0))) @ inverse(T_tool0_sp)
+        phase('assemble')
+        h = (inverse(S) @ T_start @ T_tool0_sp)[2, 3]
+        if not robot.arm.move_l(T_start, label='RL start (%.1f mm above the socket)' % (1000.0 * h)):
+            log.error('RL INSERTION (USB): could not reach the start above the socket.')
+            return 'start', {}
+        _q = np.asarray(robot.arm.q(), dtype=float)
+        _sm = getattr(robot.arm.model, 'singularity_margin', None)
+        log.info('RL INSERTION (USB): at the start, joints %s deg%s.', np.round(np.degrees(_q), 1).tolist(),
+                 '' if _sm is None else ' (nearest singularity: A%d at %.0f deg)' % (_sm(_q)[1] + 1, np.degrees(_sm(_q)[0])))
+        in_hand_fn = None
+        if str(rl_cfg.get('in_hand', 'frozen')).strip().lower() == 'tracked' and spec['kind'] == 'usb_cable':
+            if conn_tracker is None:
+                log.warning('RL INSERTION (USB): in_hand tracked, but there is no in-hand tracker -- frozen.')
+            else:
+                if not conn_tracker.running():
+                    conn_tracker.start(T_tool0_plug=robot.T_tool0_fingertip
+                                       @ P6.plug_from_belief(T_ftip_conn, T_junction_conn, conn_tracker.part))
+                T_cs = RUI.T_cad_simplug(spec)
+                win = float(rl_cfg.get('in_hand_window_s', 1.0))
+
+                def in_hand_fn():
+                    got = conn_tracker.in_hand(since=time.monotonic() - win)
+                    return None if got is None else np.asarray(got[0], dtype=float) @ T_cs
+        rows = []
+        S_inv = inverse(S)
+
+        def on_step(k, obs, act, P_bel, P_tgt, w, ts):
+            rel = S_inv @ P_bel
+            tgt = S_inv @ P_tgt
+            rows.append({'step': k, 't': time.monotonic(), 'x_mm': 1000 * rel[0, 3], 'y_mm': 1000 * rel[1, 3],
+                         'z_mm': 1000 * rel[2, 3], 'tilt_deg': float(np.degrees(np.arccos(np.clip(rel[2, 2], -1, 1)))),
+                         'tx_mm': 1000 * tgt[0, 3], 'ty_mm': 1000 * tgt[1, 3], 'tz_mm': 1000 * tgt[2, 3],
+                         'push_n': ts.meas_push, 'search_phase': -1 if ts.peck is None else ts.peck.phase,
+                         'probes': 0 if ts.peck is None else ts.peck.k,
+                         **{f'a{i}': float(v) for i, v in enumerate(act)},
+                         **{f'w{i}': float(v) for i, v in enumerate(w)}})
+            if rl_cfg.get('log_obs', True):
+                rows[-1].update({f'o{i}': float(v) for i, v in enumerate(obs)})
+        try:
+            status, info = RUI.run(robot, rl_policy, S, T_tool0_sp, rl_cfg, in_hand_fn=in_hand_fn, on_step=on_step)
+        finally:
+            if rows and out_dir:
+                with open(os.path.join(out_dir, 'rl_trace.csv'), 'w', newline='') as fh:
+                    w_ = _csv.DictWriter(fh, fieldnames=list(rows[0]))
+                    w_.writeheader()
+                    w_.writerows(rows)
+                with open(os.path.join(out_dir, 'rl_run.json'), 'w') as fh:
+                    json.dump({'policy': rl_cfg.get('policy'), 'variant': spec.get('variant'), 'kind': spec['kind'],
+                               'iteration': spec.get('iteration'), 'rl_usb': {k_: v for k_, v in rl_cfg.items()
+                                                                               if k_ != 'admittance'},
+                               'S_base': S.tolist(), 'T_tool0_sp': T_tool0_sp.tolist(),
+                               'T_base_tconn': np.asarray(T_base_tconn).tolist()}, fh, indent=1)
+        (log.info if status == 'seated' else log.error)(
+            'RL INSERTION (USB): %s after %d steps -- advance %.1f mm below the touch (%s), %d probes, peak %.1f N.',
+            status.upper(), info.get('steps', 0), info.get('advance_mm', 0.0),
+            'at %.1f mm' % info['h_touch_mm'] if info.get('h_touch_mm') is not None else 'never touched',
+            info.get('probes', 0), info.get('peak_n', 0.0))
+        if status == 'seated':
+            _passed('RL INSERTION', '%.1f mm of advance below the touch, held %.2f s' % (
+                info['advance_mm'], float(rl_cfg.get('hold_s', 0.5))), 'SEATED')
         return status, info
 
     def rl_seated():
@@ -6863,7 +6991,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
                 rl_status, rl_info = rl_insertion()
                 last_ref = robot.tool0()
                 success = rl_status == 'seated'
-                engage_missed = rl_status in ('timeout', 'turn')
+                engage_missed = rl_status in ('timeout', 'turn', 'box')   # (box: the USB policy's plug left its box)
                 why = f'the RL insertion ended {rl_status}'
                 t.data.update(insert_status=rl_status, insert_depth_mm=rl_info.get('advance_mm', 0.0))
                 est_rows.append({'attempt': 'rl', 'status': rl_status, 'depth_mm': rl_info.get('advance_mm', 0.0),
