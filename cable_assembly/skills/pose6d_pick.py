@@ -41,6 +41,7 @@ import cv2
 import numpy as np
 
 from .. import log as urlog
+from ..perception import foundationpose as FPOSE
 from ..perception import in_hand_depth as ID
 from ..perception import in_hand_plug2d as IP2
 from ..perception import pose6d as P6
@@ -1315,6 +1316,8 @@ def in_hand_tracker(cfg, robot, camera, scanner):
     tracker = ConnectorTracker(cfg, robot, camera)
     if not tracker.enabled:
         return None
+    if tracker.fpose is not None:
+        FPOSE.preload(tracker.fpose, tracker.part)        # loading in the background while the run sets up
     scanner.in_hand = tracker
     return tracker
 
@@ -1479,10 +1482,51 @@ class ConnectorTracker:
                      self.depth_axis['radius_mm'], self.depth_axis['front_to_tip_mm'],
                      ', the CAD fit where it refuses a view' if self.depth_axis_fallback else '',
                      1000.0 * self.agree_m, np.degrees(self.agree_rad))
+        # THE HELD PLUG FROM FOUNDATIONPOSE (pose6d.in_hand.foundationpose; perception/foundationpose.py; the user,
+        # 2026-11-23: "update the in-hand pose estimator with the implementation of ~/abhay_ws/FoundationPose-abhay"):
+        # NVlabs' render-and-compare networks on the plug's coloured mesh, in a process of its own (the foundationpose
+        # env) -- in place of depth_axis / rgb2d / the CAD fit for every estimate in the hand. Registered on the depth
+        # pixels about depth_axis's measure of the plug (its region and gates: this tracker's depth_axis block), its
+        # turn about the axis the half nearer the belief's; once measured (in_hand_measured), refined from the belief
+        # alone (its `tracked` block). fallback: 'depth_axis' -- a view it refuses goes to the depth measure; 'none'.
+        fp = dict(c.get('foundationpose') or {})
+        self.fpose = FPOSE.settings(fp) if fp.get('enabled', False) else None
+        # seed auto: the depth measure when held by the cable (the plug whole in view), else -- held by its body
+        # (the user, 2026-11-23), too little of it for the depth measure's gates -- a tight region about the belief
+        if self.fpose is not None and self.fpose['seed'] == 'auto':
+            self.fpose['seed'] = 'depth_axis' if self.attach_back_m > 0.0 else 'belief'
+            if self.fpose['seed'] == 'belief':
+                self.fpose.update(seed_fallback='belief', radius_mm=self.fpose['seed_radius_mm'],
+                                  behind_mm=self.fpose['seed_behind_mm'], ahead_mm=self.fpose['seed_ahead_mm'])
+                # ... and only orientations near the belief (pose6d.in_hand.foundationpose.body_local_deg): held by its
+                # body, ~20 mm of the plug shows and FoundationPose's whole-sphere search ranked a pose ~110 deg / 30 mm
+                # off first in 5 of 8 views (2026-11-23 18:46, the right one 2nd-5th at a near-equal score)
+                if self.fpose.get('local_deg') is None:
+                    self.fpose['local_deg'] = list(fp.get('body_local_deg', [5.0, 10.0, 15.0]))
+                # ... and its axis gated tight (body_max_axis_deg; 2026-11-24: placed by hand per the prompt, the
+                # measured plugs were within 7.4 deg of the belief in the three runs that went in; the outliers that
+                # sank the other two were 26 / 29 deg off). Past it a view is refused, and the belief stays.
+                self.fpose['max_axis_deg'] = float(fp.get('body_max_axis_deg', 15.0))
+                # ... and held where the prompt says (body_max_slide_mm; 2026-11-24 12:41: gripped by the cable
+                # behind the body -- measured right, 24 mm further out -- the plug bent at the contact and slid off
+                # the face): measured further along its axis than this from the belief, the grasp is refused, and a
+                # hand load asks for it to be placed again.
+                bs = fp.get('body_max_slide_mm', 10.0)
+                self.max_slide_m = None if bs is None else float(bs) / 1000.0
+        self.fpose_tracked = FPOSE.tracked(self.fpose) if self.fpose is not None else None
+        self.fpose_seed = ID.settings(da)        # the depth measure that seeds its mask (whether depth_axis is on or not)
+        if self.fpose is not None:
+            log.info('6D IN HAND: the plug from FoundationPose (pose6d.in_hand.foundationpose: %s, mask from %s; '
+                     'gates %.0f mm / %.0f deg, depth fit >= %.2f; tracked: %s)%s; agreement %.0f mm / %.0f deg.',
+                     self.fpose['mesh'] or FPOSE.MESH.get(self.part), self.fpose['seed'], self.fpose['max_tip_mm'],
+                     self.fpose['max_axis_deg'], self.fpose['min_fit'], self.fpose_tracked['mode'],
+                     ', the depth measure where it refuses a view' if self.fpose['fallback'] == 'depth_axis' else '',
+                     1000.0 * self.agree_m, np.degrees(self.agree_rad))
         # what the last measured_belief did: {'outcome': 'taken' | 'refused' | 'none' | 'off', 'mm', 'deg', 'why'}
         self.last_measure = {'outcome': 'none'}
         self.T_base_plug = None                  # lying still: the last estimate
         self.T_tool0_plug = None                 # held: where it is in the hand
+        self.T_tool0_anchor = None               # held: the grasp's belief, the prior until measured (step)
         self.held = []                           # [(monotonic time, T_tool0_plug)] accepted, held
         self.last = None                         # the last reply
         self.stats = {'estimates': 0, 'accepted': 0}
@@ -1500,6 +1544,7 @@ class ConnectorTracker:
         with self._lock:
             self.T_base_plug = None if T_base_plug is None else np.asarray(T_base_plug, dtype=float)
             self.T_tool0_plug = None if T_tool0_plug is None else np.asarray(T_tool0_plug, dtype=float)
+            self.T_tool0_anchor = self.T_tool0_plug          # the grasp's belief: every estimate's prior until measured
             self.held, self.last = [], None
             self.stats = {'estimates': 0, 'accepted': 0}
             self.why, self.keep_dir, self.kept = {}, None, 0
@@ -1578,6 +1623,14 @@ class ConnectorTracker:
         with self._lock:
             epoch, held = self._epoch, self.T_tool0_plug is not None
             prior = tool @ self.T_tool0_plug if held else self.T_base_plug
+            # UNTIL MEASURED IN THE HAND, EVERY ESTIMATE FROM THE GRASP'S BELIEF (the anchor), not from the running
+            # medoid (2026-11-24 12:47 and 12:28: the first estimate accepted was 25.7 / 29.1 deg off -- an outlier --
+            # the medoid of one is itself, the next estimates were searched about it, "agreed", and the belief moved
+            # 26 / 40 deg; the arm put the plug against the socket's face, tilted). Independent estimates about the
+            # belief: an outlier stays one, and the medoid drops it.
+            anchor = getattr(self, 'T_tool0_anchor', None)
+            if held and anchor is not None and not getattr(self, 'in_hand_measured', False):
+                prior = tool @ anchor
         if prior is None:
             return False
         use_depth = self.use_depth
@@ -1613,6 +1666,12 @@ class ConnectorTracker:
         2D outline (rgb2d) if on -- each falling back to the CAD fit for a view it refuses when its fallback_cad is
         set -- else the CAD fit. `prior`: T_base_plug (the belief carried to `tool`, the flange at the exposure)."""
         r = None
+        if getattr(self, 'fpose', None) is not None:
+            r = self._foundationpose(frame, tool, prior)
+            if r.get('found') or self.fpose['fallback'] != 'depth_axis':
+                return r
+            self._tally(r, 'FoundationPose: ')
+            return self._depth_axis(frame, tool, prior)
         if getattr(self, 'depth_axis', None) is not None:
             r = self._depth_axis(frame, tool, prior)
             if r.get('found') or not self.depth_axis_fallback:
@@ -1625,6 +1684,34 @@ class ConnectorTracker:
                 return r
         return svc.estimate(self.part, [frame], prior=prior, use_depth=use_depth, hide_gripper=False,
                             **self.request, **self._jaw(tool, frame))
+
+    def _foundationpose(self, frame, tool, prior):
+        """One estimate of the held plug from FoundationPose (perception/foundationpose.py), as the server's reply
+        reads: {'found', 'T_base_obj', 'method': 'foundationpose', 'terms'} or {'found': False, 'why'}. `prior`:
+        T_base_plug (the belief carried to `tool`, the flange at the exposure)."""
+        depth = getattr(frame, 'depth', None)
+        if depth is None or frame.T_base_cam is None:
+            return {'found': False, 'method': 'foundationpose', 'why': 'no depth in the frame'}
+        T_base_cam = np.asarray(frame.T_base_cam, dtype=float)
+        T_cam_prior = inverse(T_base_cam) @ np.asarray(prior, dtype=float)
+        tracked = getattr(self, 'in_hand_measured', False)
+        try:
+            svc = FPOSE.service(self.fpose, self.part)
+            e = svc.estimate(np.ascontiguousarray(np.asarray(frame.color)[..., ::-1]), depth, frame.K, T_cam_prior,
+                             P6.JUNCTION_Z[self.part], P6.MATING_Z[self.part],
+                             s=self.fpose_tracked if tracked else self.fpose, seed=self.fpose_seed)
+        except FPOSE.FoundationPoseError as exc:
+            return {'found': False, 'method': 'foundationpose', 'why': str(exc)}
+        terms = dict(e.get('terms') or {}, mode=e.get('mode'), seed=e.get('seed'))
+        if not e.get('found'):
+            log.debug('6D IN HAND (FoundationPose): view refused -- %s', e['why'])
+            return {'found': False, 'method': 'foundationpose', 'why': e['why'], 'terms': terms}
+        T = T_base_cam @ e['T_cam_part']
+        tip = T[:3, :3] @ [0.0, 0.0, P6.MATING_Z[self.part]] + T[:3, 3]
+        T_t = inverse(tool) @ T
+        return {'found': True, 'method': 'foundationpose', 'T_base_obj': T, 'terms': terms,
+                'tip_mm': (1000.0 * (inverse(tool)[:3, :3] @ tip + inverse(tool)[:3, 3])).round(1).tolist(),
+                'axis': T_t[:3, 2].round(4).tolist(), 'candidates': e.get('candidates')}
 
     def _depth_axis(self, frame, tool, prior):
         """One estimate of the held plug from the depth alone (perception/in_hand_depth.py), as the server's reply
@@ -1788,6 +1875,7 @@ class ConnectorTracker:
                                   P6.MATING_Z[self.part]))
                 if np.linalg.norm(tip[:3] - [0.0, 0.0, s]) < self.attach_m:
                     self.T_tool0_plug = inverse(tool) @ self.T_base_plug
+                    self.T_tool0_anchor = self.T_tool0_plug
                     self.in_hand_measured = False
                     self.held = []
                     self._epoch += 1
@@ -1869,6 +1957,18 @@ class ConnectorTracker:
         T_new = P6.belief_from_plug(T_ftip_plug, T_junction_connector, T_ftip_conn, self.part)
         T_new, dy, tilt = self.constrain(T_new, T_ftip_conn, T_tool0_fingertip)
         d_lin, d_ang = pose_error(T_ftip_conn, T_new)
+        T_old = np.asarray(T_ftip_conn, dtype=float)
+        slide = float((np.asarray(T_new)[:3, 3] - T_old[:3, 3]) @ T_old[:3, 0])     # along the connector's +X
+        max_slide = getattr(self, 'max_slide_m', None)
+        if max_slide is not None and abs(slide) > max_slide:
+            why = ('held %.0f mm %s along the plug than the prompt places it (over body_max_slide_mm %.0f): not by its '
+                   'body -- re-place it, the pads on the black body' % (1000 * abs(slide),
+                                                                        'further out' if slide > 0 else 'further in',
+                                                                        1000 * max_slide))
+            log.error('6D IN HAND: the measured connector is %s.', why)
+            self.last_measure = {'outcome': 'refused', 'mm': 1000 * d_lin, 'deg': float(np.degrees(d_ang)),
+                                 'slide_mm': 1000 * slide, 'why': why}
+            return T_ftip_conn
         if d_lin > self.max_corr_m or d_ang > self.max_corr_rad:
             log.error('6D IN HAND: the measured connector is %.1f mm / %.1f deg from the pick\'s belief -- over '
                       'pose6d.in_hand.max_correction_mm/_deg (%.0f mm / %.0f deg); the pick\'s belief stays.', 1000 * d_lin,

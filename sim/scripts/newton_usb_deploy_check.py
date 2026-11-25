@@ -17,6 +17,16 @@ conditions instead of the sim's:
     --wrench_bias F T         per-episode bias half-width [N, N m]
     --wrench_torque zero      the torque inputs zeroed
     --delay N                 the action held N steps (the controller's latency)
+    --bench                   ALL OF THE IIWA BENCH'S CONDITIONS (2026-11-24, P1 by the overmold), as below unless set:
+    --hand_mass M             the hand's mass [kg] -- on the bench the software admittance's virtual mass (3), with
+                              its damping critical (--hand_zeta 1) and the spring the admittance's (--k_lin 1e4):
+                              a physical hand of that mass is the same law as the admittance in free space; what it
+                              leaves out is the iiwa's force-sensing lag, so contact forces here are a LOWER bound
+    --rot_stiffness K         the rotation's spring [N m/rad] (the bench holds it rigid: 20, the training's top)
+    --max_turn_deg_step D     the target's turn per step capped (the bench: 0, the turns frozen)
+    --target_error off        no socket error (the bench's taught mate); the in-hand error stays (--scale)
+    --guard_n F               the bench's force guard: a world whose measured force passes F has FAILED there
+    --wrench_torque synth     the torque inputs synthesised from the force at the plug's tip (the bench's option)
 The env runs the same clamps and search (its own copy; parity says they agree). Reported: seated at the end (the true
 plug), the end states, and the SEATED DETECTOR's calibration (rl_usb_insertion.SeatDetector over a grid of
 advance thresholds, hold 0.5 s): declared and truly seated, declared but not, never declared but seated.
@@ -86,6 +96,16 @@ def build(a, delay):
     ck = sorted(glob.glob(os.path.join(CHECKPOINT_DIR, a.variant, "model_*.pt")))[-1]
     cfg = make_cfg(a.variant, num_envs=a.worlds)
     cfg.domain = dataclasses.replace(cfg.domain, action_delay=(delay, delay))
+    if getattr(a, "hand_mass", None):   # the admittance's virtual hand (see --hand_mass)
+        k = float(a.k_lin)
+        cfg.domain = dataclasses.replace(cfg.domain, hand_mass=(a.hand_mass, a.hand_mass), lin_stiffness=(k, k))
+        # kd per world = model.lin_kd * sqrt(k / model.lin_ke) (env reset): critical at this mass and k
+        cfg.model = dataclasses.replace(cfg.model, lin_ke=k, lin_kd=2.0 * a.hand_zeta * (a.hand_mass * k) ** 0.5)
+    if getattr(a, "rot_stiffness", None):
+        cfg.domain = dataclasses.replace(cfg.domain, rot_stiffness=(a.rot_stiffness, a.rot_stiffness))
+    if getattr(a, "target_error", "on") == "off":
+        cfg.errors = dataclasses.replace(cfg.errors, target_xy=0.0, target_z=0.0, target_tilt_deg=0.0,
+                                         target_yaw_deg=0.0)
     if a.episode_s:
         cfg.episode_s = a.episode_s
     _, env_cls = env_classes(v["env"])
@@ -179,6 +199,10 @@ def evaluate(a):
     adv = np.full((steps, n), np.nan)
     seated = np.zeros((steps, n), bool)
     voided = np.zeros(n, bool)
+    peak = np.zeros(n)
+    guard_at = np.full(n, -1)
+    touch_at = np.full(n, -1)
+    first_touch_peak = np.zeros(n)
     for k in range(steps):
         acts = np.zeros((n, 6))
         for i in range(n):
@@ -190,11 +214,21 @@ def evaluate(a):
             ts.T_P_X = P_X
             ts.k_lin, ts.k_rot = float(env.k_lin[i]), float(env.k_rot[i])  # (the robot: its admittance's stiffness)
             w = w_true + rng.standard_normal(6) * nz + bias[i]
-            if a.wrench_torque == "zero":
-                w[3:] = 0.0
+            ts.torque_mode = a.wrench_torque          # keep | zero | synth (the robot code's own)
             Mi = (M0[i] if a.in_hand == "frozen" else M)
             o = ts.observe(P, w, Mi, w_push=w)
             acts[i] = pols[i](o)
+            f_meas = float(np.linalg.norm(w[:3]))
+            peak[i] = max(peak[i], f_meas)
+            if a.guard_n and guard_at[i] < 0 and f_meas > a.guard_n:
+                guard_at[i] = k
+            if touch_at[i] < 0 and ts.meas_push > 1.0:
+                touch_at[i] = k
+            if 0 <= touch_at[i] and k - touch_at[i] < 10:   # the force over the first half second of contact
+                first_touch_peak[i] = max(first_touch_peak[i], f_meas)
+            if 0 <= guard_at[i]:   # the bench ends the run here: hold still (the action zero, the push off)
+                acts[i] = np.zeros(6)
+                acts[i][2] = float(spec["env"].get("base_push", 0.0))   # cancels the base push the env adds
             r = RU.SeatDetector(1.0, 0.0, 0.0).ref(ts) if ts.peck is not None else None
             if ts.peck is None:  # (the plug-held kind: the first push over 1 N)
                 det = getattr(ts, "_det", None) or RU.SeatDetector(1.0, 0.0, 0.0)
@@ -202,11 +236,32 @@ def evaluate(a):
                 det(ts, 0.0)
                 r = det.h_touch
             adv[k, i] = np.nan if r is None else 1000.0 * (r - float(ts.p_rel[2]))
+            prev = ts.P_tgt.copy()
             ts.apply(acts[i])
+            if a.max_turn_deg_step is not None:   # the bench's turn cap: the robot's target and the env's action
+                ts.P_tgt, _ = RU.cap_turn(prev, ts.P_tgt, np.radians(a.max_turn_deg_step))
+                rs = float(spec["env"]["rot_scale_deg"])
+                nrm = float(np.linalg.norm(acts[i][3:])) * rs
+                if nrm > a.max_turn_deg_step:
+                    acts[i][3:] *= a.max_turn_deg_step / nrm
         env.step(torch.as_tensor(acts, dtype=torch.float32, device=env.device))
         seated[k] = env.plug_state()[3].cpu().numpy()
         voided |= env.voided.cpu().numpy()
     end_seated = seated[-1] & ~voided
+    guarded = guard_at >= 0
+    # seated BEFORE the guard tripped (the bench stops there; a seat after it would not happen)
+    seated_ok = np.array([bool(seated[guard_at[i], i]) if guarded[i] else bool(end_seated[i]) for i in range(n)]) & ~voided
+    ever_seated_k = np.array([int(np.argmax(seated[:, i])) if seated[:, i].any() else -1 for i in range(n)])
+    touched = touch_at >= 0
+    bench = {"seated_bench": float(seated_ok.mean()), "guard_trips": float(guarded.mean()),
+             "guard_n": a.guard_n, "touched": float(touched.mean()),
+             "first_touch_peak_n": {q: float(np.percentile(first_touch_peak[touched], p)) for q, p in
+                                    (("median", 50), ("p90", 90), ("max", 100))} if touched.any() else None,
+             "peak_n": {"median": float(np.median(peak)), "p90": float(np.percentile(peak, 90))},
+             "seat_time_s": float(np.median(ever_seated_k[ever_seated_k >= 0]) / float(spec["env"]["policy_hz"]))
+             if (ever_seated_k >= 0).any() else None,
+             "guard_time_s": float(np.median(guard_at[guarded]) / float(spec["env"]["policy_hz"]))
+             if guarded.any() else None}
     hold = int(round(0.5 * float(spec["env"]["policy_hz"])))
     rows = []
     for thr in np.arange(4.0, 12.5, 0.5):
@@ -228,7 +283,10 @@ def evaluate(a):
                      "never_declared_but_seated": missed / n})
     out = {"variant": a.variant, "worlds": n, "scale": a.scale, "in_hand": a.in_hand, "wrench_noise": a.wrench_noise,
            "wrench_bias": a.wrench_bias, "wrench_torque": a.wrench_torque, "delay": a.delay,
-           "seated_at_end": float(end_seated.mean()), "voided": float(voided.mean()), "detector": rows}
+           "seated_at_end": float(end_seated.mean()), "voided": float(voided.mean()),
+           "bench": {"hand_mass": a.hand_mass, "k_lin": a.k_lin if a.hand_mass else None, "rot_stiffness": a.rot_stiffness,
+                     "max_turn_deg_step": a.max_turn_deg_step, "target_error": a.target_error, **bench},
+           "detector": rows}
     print(json.dumps({k: v for k, v in out.items() if k != "detector"}, indent=1))
     print("advance_mm  declared&seated  declared&NOT  missed")
     for r in rows:
@@ -252,12 +310,29 @@ def main():
     p.add_argument("--in_hand", default="tracked", choices=["tracked", "frozen"])
     p.add_argument("--wrench_noise", type=float, nargs=2, default=None, help="[N, N m] (default: the training's)")
     p.add_argument("--wrench_bias", type=float, nargs=2, default=None, help="[N, N m] (default: the training's)")
-    p.add_argument("--wrench_torque", default="keep", choices=["keep", "zero"])
-    p.add_argument("--delay", type=int, default=0)
+    p.add_argument("--wrench_torque", default=None, choices=["keep", "zero", "synth"])
+    p.add_argument("--delay", type=int, default=None)
+    p.add_argument("--bench", action="store_true", help="the iiwa bench's conditions (the docstring)")
+    p.add_argument("--hand_mass", type=float, default=None, help="[kg] the admittance's virtual mass")
+    p.add_argument("--hand_zeta", type=float, default=1.0)
+    p.add_argument("--k_lin", type=float, default=1.0e4, help="[N/m] the admittance's spring (with --hand_mass)")
+    p.add_argument("--rot_stiffness", type=float, default=None)
+    p.add_argument("--max_turn_deg_step", type=float, default=None)
+    p.add_argument("--target_error", default=None, choices=["on", "off"])
+    p.add_argument("--guard_n", type=float, default=None)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default=None, help="eval: write the result here (json)")
     a = p.parse_args()
     a.worlds = a.worlds or (32 if a.cmd == "parity" else 256)
+    if a.bench:   # the iiwa bench, 2026-11-24 (P1 by the overmold): each unset option to the bench's value
+        for k_, v_ in dict(hand_mass=3.0, rot_stiffness=20.0, max_turn_deg_step=0.0, target_error="off", guard_n=25.0,
+                           wrench_torque="synth", in_hand="frozen", wrench_noise=[1.0, 0.05], wrench_bias=[2.0, 0.05],
+                           delay=1).items():
+            if getattr(a, k_) is None or (k_ == "in_hand" and a.in_hand == "tracked"):
+                setattr(a, k_, v_)
+    a.wrench_torque = a.wrench_torque or "keep"
+    a.delay = 0 if a.delay is None else a.delay
+    a.target_error = a.target_error or "on"
     sys.exit(parity(a) if a.cmd == "parity" else evaluate(a))
 
 

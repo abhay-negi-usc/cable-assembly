@@ -29,6 +29,10 @@ THE DATAGRAM, one JSON object (version 1):
     dry_run  true when the arm is the kinematic simulator
     held     the part in the hand (Robot.hold), or null: {name, mesh (a PLY's path), scale (to m),
              T_tool0 (its CAD frame in tool0, 4x4)} -- the viewer reads the mesh and draws it on tool0
+    wrench   the TARED contact wrench arm.wrench() [fx, fy, fz (N), tx, ty, tz (N m)]: base_link axes, the moment
+             about the flange -- tared whenever the task tares (Arm.zero_ft); null when it cannot be read
+    wrench_tool  the same in tool0's axes (R_base_tool0^T applied to force and moment); null likewise
+             (the viewer's "Wrench (tared)" window plots them; the user, 2026-11-23)
 
 CONFIG (a `live_view:` block; configs/cells/iiwa14_bench.yaml turns it on):
     enabled      false
@@ -123,7 +127,25 @@ class LivePublisher:
             'gripper': None if g is None else int(g),
             'phase': getattr(self.arm, 'phase', ''), 'dry_run': bool(self.arm.dry_run),
             'held': self.held,
+            **self._wrench(),
         }
+
+    def _wrench(self):
+        """{'wrench', 'wrench_tool'}: the arm's tared wrench (base axes) and in tool0's axes, or None each. The iiwa's is
+        its FRI driver's shared-memory torques through the Jacobian -- a read, as the trial recorder's 100 Hz one."""
+        try:
+            w = np.asarray(self.arm.wrench(), dtype=float)
+            if w.shape != (6,) or not np.all(np.isfinite(w)):
+                return {'wrench': None, 'wrench_tool': None}
+        except Exception:                    # noqa: BLE001 -- no wrench on this arm / not yet
+            return {'wrench': None, 'wrench_tool': None}
+        try:
+            R = np.asarray(self.arm.fk(self.arm.q()), dtype=float)[:3, :3]
+            wt = np.r_[R.T @ w[:3], R.T @ w[3:]]
+            tool = [round(float(x), 4) for x in wt]
+        except Exception:                    # noqa: BLE001
+            tool = None
+        return {'wrench': [round(float(x), 4) for x in w], 'wrench_tool': tool}
 
     def _send(self):
         """Sample and send once. Raises if the state cannot be read; a lost datagram is silent."""

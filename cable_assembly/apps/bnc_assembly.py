@@ -180,6 +180,17 @@ def _save_engage_trace(path, rows):
         w.writerows(rows)
 
 
+def _travel_in_mm(trace):
+    """The measured connector's deepest point (trace column meas_x_mm) past where the 'contact' stage ended; None
+    without a contact stage or a later one."""
+    ic = [i for i, r in enumerate(trace or ()) if r[1] == 'contact']
+    if not ic:
+        return None
+    x0 = float(trace[ic[-1]][4])
+    later = [float(r[4]) for r in trace[ic[-1] + 1:] if float(r[4]) == float(r[4])]
+    return None if not later or x0 != x0 else max(later) - x0
+
+
 def _report_engage_trace(trace):
     """Say WHAT MOVED, per stage, in one table.
 
@@ -1113,6 +1124,17 @@ def build_and_run(cfg, robot, camera, args, task=None):
     # ENGAGE TERMINATION -- travel is the positive signal, force the resistive one, timeout the
     # backstop. See engage_insertion.
     en_travel_mm = _num(en, 'travel_mm', 5.0)
+    # INSERTED ONLY THIS DEEP (assembly.engage.min_depth_mm, past the target -- the recorded mate as the 6D pose puts
+    # it; null: off). The engage's travel and its seat confirmation do not tell sliding INTO the socket from sliding
+    # DOWN ITS FACE (2026-11-24: three of six "INSERTED" runs had the plug below the mouth). Where the engage ended
+    # is: the three in ended +2.6..+3.2 mm, the three on the face -0.2..-4.4 mm. Shallower: a miss (re-aim, recovery).
+    en_min_depth_mm = en.get('min_depth_mm')
+    en_min_depth_mm = None if en_min_depth_mm is None else float(en_min_depth_mm)
+    # ... OR THIS FAR IN SINCE THE CONTACT (min_travel_in_mm; null: off): the same question without the target -- the
+    # depth past the target reads the 6D target's and the in-hand belief's error along the axis (the bench's 6D target
+    # ~4 mm short of the seat; the dry cell's at it, where the same bar failed every seated dry run).
+    en_min_in_mm = en.get('min_travel_in_mm')
+    en_min_in_mm = None if en_min_in_mm is None else float(en_min_in_mm)
     en_timeout_s = _num(en, 'timeout_s', 15.0)
     en_align_s = _num(en, 'align_s', 2.0)
     # FORCE-LIMITED ADVANCE (the user, 2026-11-06: "the linear motion of the engage phase is too fast leading to the
@@ -1337,12 +1359,16 @@ def build_and_run(cfg, robot, camera, args, task=None):
             log.warning('RL INSERTION (USB): assembly.rl_usb.zero_action -- THE CONTROLLER ALONE (base push + peck '
                         'search); the policy is loaded for its constants only.')
         log.info('RL INSERTION (USB): policy %s -- variant %s (%s, iteration %s%s); %s observation, history %d, '
-                 'peck search %s, caps %.0f N / %.2f N m, up to %.0f s; in hand %s; seated = %.1f mm of advance '
-                 'below the touch, held %.2f s; guard %.0f N.', _pp, _s.get('variant'), _s['kind'], _s.get('iteration'),
-                 ', env RECONSTRUCTED from the branch' if _s.get('reconstructed') else '', _e['obs_mode'],
+                 'peck search %s, caps %.0f N / %.2f N m, up to %.0f s; in hand %s; seated: %s; guard %.0f N.',
+                 _pp, _s.get('variant'), _s['kind'], _s.get('iteration'),
+                 ', env RECONSTRUCTED from the branch' if _s.get('reconstructed') else '', _e.get('obs_mode', 'wrench'),
                  int(_e['history']), 'ON' if _e.get('search') and _s['kind'] == 'usb_cable' else 'off',
                  float(_e['max_force']), float(_e['max_torque']), float(rl_cfg.get('max_s') or _e['episode_s']), _ih,
-                 float(rl_cfg.get('seated_advance_mm', 8.0)), float(rl_cfg.get('hold_s', 0.5)),
+                 ('the operator says, after the whole episode' if str(rl_cfg.get('verdict', 'operator')).lower()
+                  == 'operator' and rl_cfg.get('seated_advance_mm') is None else
+                  '%s mm of advance below the touch, held %.2f s%s' % (
+                      rl_cfg.get('seated_advance_mm'), float(rl_cfg.get('hold_s', 0.5)),
+                      ', then the operator' if str(rl_cfg.get('verdict', 'operator')).lower() == 'operator' else '')),
                  float(rl_cfg.get('guard_force_n', 10.0)))
     elif ins_mode == 'rl':
         from ..skills import rl_insertion as RLI
@@ -2114,6 +2140,25 @@ def build_and_run(cfg, robot, camera, args, task=None):
     if pose_method == 'pose6d':
         T_junction_conn[1:3, 3] = 0.0
         T_ftip_conn = inverse(_grip_off) @ T_junction_conn      # = held_belief, the datum on the axis
+
+    # THE 6D TARGET'S CORRECTION (pose6d.target_offset_mm: x into the socket, y, z -- the target connector frame's;
+    # none: the CAD's seat as it is). The USB's, 2026-11-24: in three hand-load runs that went in, the plug read
+    # +4.0 / +4.4 / +4.6 mm past the 6D target at the floor and 3.6-5.9 mm past the mouth's place at the first contact,
+    # having travelled the plug's own 10.35 mm between -- the target sat ~4.3 mm short of the seat relative to the
+    # in-hand belief. Which of the two holds the error the runs cannot say; only their difference reaches the plug, and
+    # every 6D target (coarse, refined, online, the dry cell's stand-in) is moved by it alike.
+    _toff_mm = np.asarray(cfg.get_path('pose6d.target_offset_mm') or [0.0, 0.0, 0.0], dtype=float)
+    if _toff_mm.shape != (3,):
+        log.error('pose6d.target_offset_mm must be [x, y, z] mm, got %r.', cfg.get_path('pose6d.target_offset_mm'))
+        return False
+    if np.any(_toff_mm) and pose_method == 'pose6d':
+        log.info('6D TARGET: moved %s mm in its own frame (pose6d.target_offset_mm; x into the socket).',
+                 _toff_mm.tolist())
+
+    def target_from_socket(T_base_socket, socket):
+        """P6.target_from_socket with pose6d.target_offset_mm applied."""
+        T = P6.target_from_socket(T_base_socket, T_junction_conn, socket=socket)
+        return T @ translation_matrix(_toff_mm / 1000.0) if np.any(_toff_mm) else T
     # THE DRY CELL (a dry run, dry_cell.enabled): its scanner, its virtual jack on the arm's contact hook, its
     # gripper stall -- see apps/_dry_cell.py. Its plug lies where the reset pose puts a cable (set below).
     dry = _dry_cell.DryCell.setup(cfg, robot, T_junction_conn)
@@ -3001,6 +3046,19 @@ def build_and_run(cfg, robot, camera, args, task=None):
                  1000.0 * np.linalg.norm(d[:3, 3]), np.round(1000.0 * d[:3, 3], 1).tolist(),
                  ' -- the bench grasp is not the sim\'s (45 mm behind the junction, 20 deg, on the cable axis)'
                  if spec['kind'] == 'usb_cable' and np.linalg.norm(d[:3, 3]) > 0.008 else '')
+        # THE PLUG WHERE THE POLICY WAS TRAINED TO HOLD IT: the cable policies saw the plug within ~3 mm of the sim's
+        # hand. 2026-11-20 18:33 the in-hand estimate put it 24 mm off (the belief moved 27 mm / 7.6 deg) and A4 ran
+        # anyway -- refused now, before the arm goes to the start.
+        _lim = float(rl_cfg.get('max_hand_off_mm', 10.0))
+        if spec['kind'] == 'usb_cable' and 1000.0 * np.linalg.norm(d[:3, 3]) > _lim and rl_cfg.get('zero_action'):
+            log.warning('RL INSERTION (USB): the plug is held %.1f mm from the sim\'s hand -- run anyway: zero_action '
+                        '(V0) has no policy to mislead.', 1000.0 * np.linalg.norm(d[:3, 3]))
+        elif spec['kind'] == 'usb_cable' and 1000.0 * np.linalg.norm(d[:3, 3]) > _lim:
+            log.error('RL INSERTION (USB): the plug is held %.1f mm from where the policy was trained to hold it (over '
+                      'assembly.rl_usb.max_hand_off_mm %.0f) -- NOT RUN. Load the cable 45 mm behind the overmold, on '
+                      'the pads\' axis, and check the in-hand estimate in the live view.', 1000.0 * np.linalg.norm(d[:3, 3]),
+                      _lim)
+            return 'grasp', {}
         T_start = RUI.start_pose(spec, S, float(rl_cfg.get('start_scale', 1.0))) @ inverse(T_tool0_sp)
         phase('assemble')
         h = (inverse(S) @ T_start @ T_tool0_sp)[2, 3]
@@ -3011,6 +3069,8 @@ def build_and_run(cfg, robot, camera, args, task=None):
         _sm = getattr(robot.arm.model, 'singularity_margin', None)
         log.info('RL INSERTION (USB): at the start, joints %s deg%s.', np.round(np.degrees(_q), 1).tolist(),
                  '' if _sm is None else ' (nearest singularity: A%d at %.0f deg)' % (_sm(_q)[1] + 1, np.degrees(_sm(_q)[0])))
+        if rl_cfg.get('teach'):
+            return rl_usb_teach(T_tool0_conn)
         in_hand_fn = None
         if str(rl_cfg.get('in_hand', 'frozen')).strip().lower() == 'tracked' and spec['kind'] == 'usb_cable':
             if conn_tracker is None:
@@ -3040,29 +3100,153 @@ def build_and_run(cfg, robot, camera, args, task=None):
                          **{f'w{i}': float(v) for i, v in enumerate(w)}})
             if rl_cfg.get('log_obs', True):
                 rows[-1].update({f'o{i}': float(v) for i, v in enumerate(obs)})
+        status, info = 'error', {}
         try:
             status, info = RUI.run(robot, rl_policy, S, T_tool0_sp, rl_cfg, in_hand_fn=in_hand_fn, on_step=on_step)
         finally:
+            # ONE PAIR OF FILES PER ATTEMPT: a second attempt in the same trial wrote over the first (2026-11-24 15:28,
+            # P1's first attempt lost): rl_trace.csv / rl_run.json, then rl_trace_2.csv / rl_run_2.json, ...
+            _sfx = ''
+            if out_dir:
+                _n = 1
+                while os.path.exists(os.path.join(out_dir, f'rl_run{_sfx}.json')):
+                    _n += 1
+                    _sfx = f'_{_n}'
             if rows and out_dir:
-                with open(os.path.join(out_dir, 'rl_trace.csv'), 'w', newline='') as fh:
+                with open(os.path.join(out_dir, f'rl_trace{_sfx}.csv'), 'w', newline='') as fh:
                     w_ = _csv.DictWriter(fh, fieldnames=list(rows[0]))
                     w_.writeheader()
                     w_.writerows(rows)
-                with open(os.path.join(out_dir, 'rl_run.json'), 'w') as fh:
+                with open(os.path.join(out_dir, f'rl_run{_sfx}.json'), 'w') as fh:
                     json.dump({'policy': rl_cfg.get('policy'), 'variant': spec.get('variant'), 'kind': spec['kind'],
                                'iteration': spec.get('iteration'), 'rl_usb': {k_: v for k_, v in rl_cfg.items()
                                                                                if k_ != 'admittance'},
                                'S_base': S.tolist(), 'T_tool0_sp': T_tool0_sp.tolist(),
-                               'T_base_tconn': np.asarray(T_base_tconn).tolist()}, fh, indent=1)
+                               'T_base_tconn': np.asarray(T_base_tconn).tolist(),
+                               'run': {'status': status, **{k_: v for k_, v in info.items()
+                                                            if isinstance(v, (int, float, str, type(None)))}}},
+                              fh, indent=1)
+        # THE DEPTH RULE (as the engage's: assembly.engage.min_depth_mm; 2026-11-24, six hand-load engage runs all
+        # "INSERTED", three with the plug on the face below the mouth -- where the plug ended along the target's axis
+        # told them apart): the believed connector's depth past the target the run was given (not the injected
+        # offset's). Its bar depends on that target: the 6D estimate's sits ~4 mm short of the seat (seated read
+        # +2.6..+3.2 mm), the taught mate IS the seat (rl_usb.min_depth_mm / min_depth_taught_mm; null: no rule).
+        # It reads the BELIEVED plug: a cable policy's plug blocked on the face while the cable bends reads deeper
+        # than it is (this file's docstring) -- for those the operator's verdict stays the one that counts.
+        _key = 'min_depth_taught_mm' if tgt_source == 'kinematic' else 'min_depth_mm'
+        _min_d = rl_cfg.get(_key)
+        _rel = inverse(T_base_tconn) @ (robot.tool0() @ T_tool0_conn)
+        info['depth_mm'] = float(matrix_to_xyzrpy(_rel)[0][0] * 1000.0)
+        info['depth_rule'] = None if _min_d is None else ('in' if info['depth_mm'] >= float(_min_d) else 'not in')
+        if _min_d is not None:
+            log.info('RL INSERTION (USB): the plug ended %+.2f mm past the target (%s): the depth rule (%s %+.1f) says '
+                     '%s.', info['depth_mm'], 'the taught mate' if tgt_source == 'kinematic' else 'the 6D estimate',
+                     _key, float(_min_d), info['depth_rule'].upper())
+        _verdict = str(rl_cfg.get('verdict', 'operator')).strip().lower()
+        if _verdict != 'operator' and status == 'seated' and info['depth_rule'] == 'not in':
+            log.error('RL INSERTION (USB): the detector said seated, but the plug ended %+.2f mm past the target -- under '
+                      'assembly.rl_usb.%s %+.1f: on the face, not in. A miss.', info['depth_mm'], _key, float(_min_d))
+            info['arm_status'], status = status, 'shallow'
+        if _verdict == 'operator' and status in ('timeout', 'seated'):
+            # THE OPERATOR'S VERDICT: the arm cannot tell (skills/rl_usb_insertion.py). The plug is still held where
+            # the policy left it.
+            ans = ask('\n[RL VERDICT] The policy ran %s (%d steps, peak %.1f N, %d probes)%s. LOOK AT THE PLUG: is it '
+                      'SEATED (home, the overmold ~1.7 mm off the face)? y = seated, n = not: ' % (
+                          status, info.get('steps', 0), info.get('peak_n', 0.0), info.get('probes', 0),
+                          '' if info['depth_rule'] is None else '; the depth reads %+.1f mm past the target -- %s by '
+                          'the depth rule' % (info['depth_mm'], info['depth_rule'].upper())))
+            ans = None if ans is None else ans.strip().lower()
+            info['arm_status'] = status
+            info['operator'] = ans
+            status = 'seated' if ans in ('y', 'yes') else 'timeout'
+            log.info('RL INSERTION (USB): the operator says %s.', 'SEATED' if status == 'seated' else
+                     'NOT seated' if ans else 'nothing (no answer) -- counted as NOT seated')
+            if info['depth_rule'] is not None and (info['depth_rule'] == 'in') != (status == 'seated') and ans:
+                log.warning('RL INSERTION (USB): the operator and the depth rule DISAGREE (the depth %+.2f mm, %s %+.1f) '
+                            '-- the operator\'s verdict counts; worth a look at the engage images and the in-hand '
+                            'belief.', info['depth_mm'], _key, float(_min_d))
+            if rows and out_dir:
+                p_ = os.path.join(out_dir, f'rl_run{_sfx}.json')
+                with open(p_) as fh:
+                    rec_ = json.load(fh)
+                rec_.update(verdict={'by': 'operator', 'answer': ans, 'seated': status == 'seated',
+                                     'arm_status': info['arm_status'], 'depth_mm': info['depth_mm'],
+                                     'depth_rule': info['depth_rule']})
+                with open(p_, 'w') as fh:
+                    json.dump(rec_, fh, indent=1)
         (log.info if status == 'seated' else log.error)(
-            'RL INSERTION (USB): %s after %d steps -- advance %.1f mm below the touch (%s), %d probes, peak %.1f N.',
+            'RL INSERTION (USB): %s after %d steps -- advance %.1f mm below the touch (%s), %d probes, peak %.1f N%s.',
             status.upper(), info.get('steps', 0), info.get('advance_mm', 0.0),
             'at %.1f mm' % info['h_touch_mm'] if info.get('h_touch_mm') is not None else 'never touched',
-            info.get('probes', 0), info.get('peak_n', 0.0))
+            info.get('probes', 0), info.get('peak_n', 0.0),
+            ('; the turn cap cut %d steps (asked up to %.2f deg)' % (info['turn_capped'], info['turn_asked_deg_max'])
+             if info.get('turn_capped') else '')
+            + ('; %.1f Hz (trained 20), %d steps late' % (info['rate_hz'], info.get('late_steps', 0))
+               if info.get('rate_hz') else ''))
         if status == 'seated':
-            _passed('RL INSERTION', '%.1f mm of advance below the touch, held %.2f s' % (
-                info['advance_mm'], float(rl_cfg.get('hold_s', 0.5))), 'SEATED')
+            _passed('RL INSERTION', 'the operator says seated' if info.get('operator') else
+                    '%.1f mm of advance below the touch, held %.2f s' % (info['advance_mm'], float(rl_cfg.get('hold_s', 0.5))),
+                    'SEATED')
         return status, info
+
+    def rl_usb_teach(T_tool0_conn):
+        """THE TEACH STEP (assembly.rl_usb.teach; usb_assembly_rl --teach): from the RL start above the socket, the
+        arm HAND-GUIDED (skills/rl_usb_insertion.hand_guide) -- the operator pushes the plug home by the gripper and
+        presses Enter -- and the connector's pose there, the measured flange times the in-hand belief, is the TAUGHT
+        MATE: written, if the operator says so, as the frames file's targets.<target_frame> (what --target taught
+        runs to). Its difference from the socket this run went to (the 6D estimate, or the record) is one sample of
+        the socket-estimate error (M2). Returns ('seated', info) when written or declined -- the plug is home: release
+        and back off as after a seat --, else ('teach_<why>', info)."""
+        from ..skills import rl_usb_insertion as RUI
+        guide = dict(rl_cfg.get('teach_guide') or {})
+        g = {**RUI.TEACH_GUIDE, **guide}
+        log.info('TEACH: HAND GUIDE -- push the GRIPPER (not the cable) to put the plug home in the socket, gently: it '
+                 'follows over %.1f N, at most %.0f mm/s however hard you push, %s; at most %.0f mm from here; stops '
+                 'over %.0f N. Let go when it is home.', g['deadband_n'], g['max_speed_mm_s'],
+                 'turning too' if g['free_rotation'] else 'NOT turning (the 6D estimate\'s orientation)',
+                 g['max_mm'], g['guard_n'])
+        status, T_meas, info = RUI.hand_guide(robot, T_tool0_conn, lambda: ask(
+            '\n[TEACH] Hand-guide ON. Push the plug HOME by the gripper, let go, then press Enter here '
+            '(q + Enter: abort): '), guide)
+        if status == 'dry':
+            T_meas = T_base_tconn @ inverse(T_tool0_conn)     # (a dry run: where the belief puts it home)
+        elif status != 'done':
+            log.error('TEACH: %s -- nothing recorded.', 'aborted by the operator' if status == 'abort' else status)
+            return 'teach_' + status, info
+        T_taught = T_meas @ T_tool0_conn @ inverse(R_clock)   # the targets: entry's frame (the clock rolled back)
+        rel = inverse(T_base_socket) @ T_taught
+        _x, _r = matrix_to_xyzrpy(rel)
+        log.info('TEACH: the taught mate is %s mm / %s deg (rpy) from the socket this run went to (%s), in its axes; '
+                 'guided %.1f mm / %.1f deg in %.0f s, peak %.1f N.', np.round(1000 * _x, 2).tolist(),
+                 np.round(np.degrees(_r), 2).tolist(), tgt_source, info['moved_mm'], info['turned_deg'], info['s'],
+                 info['peak_n'])
+        rec = {'target_frame': tname, 'T_taught': T_taught.tolist(), 'T_flange': np.asarray(T_meas).tolist(),
+               'T_tool0_conn': np.asarray(T_tool0_conn).tolist(), 'T_run_socket': np.asarray(T_base_socket).tolist(),
+               'run_socket_source': tgt_source, 'taught_in_run_socket_mm': (1000 * _x).tolist(),
+               'taught_in_run_socket_rpy_deg': np.degrees(_r).tolist(), 'guide': info, 'dry_run': status == 'dry',
+               'written': False}
+        path = tool_frames.frames_path(cfg)
+        if status == 'dry':
+            log.info('TEACH: [dry-run] would write targets.%s = xyz_mm %s rpy_deg %s to %s.', tname,
+                     np.round(1000 * T_taught[:3, 3], 2).tolist(),
+                     np.round(np.degrees(matrix_to_xyzrpy(T_taught)[1]), 2).tolist(), path)
+        else:
+            ans = ask('\n[TEACH] Write it as targets.%s in %s? (moved %.1f mm / %.1f deg from the run\'s socket) y/n: '
+                      % (tname, path, 1000 * np.linalg.norm(_x), np.degrees(np.linalg.norm(RUI.rotvec(rel[:3, :3])))))
+            if ans is not None and ans.strip().lower() in ('y', 'yes'):
+                note = ['TAUGHT %s (usb_assembly_rl --teach): the plug hand-guided home, the flange measured, times '
+                        'the in-hand belief.' % time.strftime('%Y-%m-%d %H:%M'),
+                        'It was %s mm / %s deg (rpy) from the run\'s socket (%s), in that socket\'s axes.' % (
+                            np.round(1000 * _x, 2).tolist(), np.round(np.degrees(_r), 2).tolist(), tgt_source)]
+                tool_frames.write_target(path, tname, T_taught, note)
+                rec['written'] = True
+            else:
+                log.warning('TEACH: not written (the operator said %r).', ans)
+        if out_dir:
+            with open(os.path.join(out_dir, 'teach.json'), 'w') as fh:
+                json.dump(rec, fh, indent=1)
+        info['taught'] = rec['written']
+        return 'seated', info
 
     def rl_seated():
         """What connector_clocking hands collar clocking, for a plug the policy SEATED: the belief reset
@@ -3223,7 +3407,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
                 return None
             T_new = np.asarray(m['T_base_obj'], dtype=float)
             socket_obj[0] = T_new
-            _anchor_target(P6.target_from_socket(T_new, T_junction_conn, socket=part))
+            _anchor_target(target_from_socket(T_new, part))
             rec['applied'] = True
             log.info('%s. The run is re-anchored on it (the orientation the 6D pose\'s) -- %s/standoff_*_est.png.',
                      said, d)
@@ -4057,6 +4241,13 @@ def build_and_run(cfg, robot, camera, args, task=None):
             inverse(T_base_tconn) @ (robot.tool0() @ T_tool0_conn))[0][0] * 1000.0)
         _engage_report(status, end_state, depth, det, guard_en, combo, confirm)
         _report_engage_trace(trace)
+        # HOW FAR IN SINCE THE CONTACT (assembly.engage.min_travel_in_mm): the measured connector's deepest point past
+        # where the contact stage ended -- no target in it, so no error of the target's or the belief's along the axis
+        # (2026-11-24: in the socket 9.0 / 10.5 / 10.8 mm, the USB plug's 10.35 mm depth; on the face 3.1 / 4.3 mm).
+        _engage_extra['travel_in_mm'] = _travel_in_mm(trace)
+        if _engage_extra['travel_in_mm'] is not None:
+            log.info('    in since the contact: %.2f mm (deepest past where the contact stage ended).',
+                     _engage_extra['travel_in_mm'])
         if trace:
             _save_engage_trace(os.path.join(out_dir, 'engage_trace.csv'), trace)
         if obs:
@@ -5383,7 +5574,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
         if T_socket is None:
             log.error('6D POSE (dry cell): no socket pose to stand in -- %s. Set dry_cell.socket.', src)
             return False
-        T_target = P6.target_from_socket(T_socket, T_junction_conn, socket=socket)
+        T_target = target_from_socket(T_socket, socket)
         log.info('6D POSE (dry cell): the %s stands in at %s mm -- %s; target at %s mm.', socket,
                  np.round(T_socket[:3, 3] * 1000.0, 1).tolist(), src, np.round(T_target[:3, 3] * 1000.0, 1).tolist())
         _anchor_target(T_target)
@@ -5445,7 +5636,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
         # searched for -- and the orbit, should the first view not find it.
         prior = None
         if tname in targets:
-            prior = targets[tname] @ inverse(T_junction_conn) @ inverse(P6.seated_junction_in_socket(socket))
+            prior = P6.socket_from_target(targets[tname], T_junction_conn, socket, _toff_mm)
         # THE LAST MEASURED SOCKET, FROM AN EARLIER RUN (the user, 2026-11-04): the fixture does not move,
         # and the recorded target sits ~10 mm / 3-6 deg from where the 6D estimator puts the socket --
         # outside a refine's reach, so every coarse view failed its refine (1.5 s) and searched the
@@ -5553,7 +5744,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
             d_lin_c, d_ang_c = pose_error(socket_obj[0], res['T_base_obj'])
             log.info('6D POSE: the refined socket is %.2f mm / %.2f deg from the coarse one.',
                      1000.0 * d_lin_c, np.degrees(d_ang_c))
-        T_target = P6.target_from_socket(res['T_base_obj'], T_junction_conn, socket=socket)
+        T_target = target_from_socket(res['T_base_obj'], socket)
         draw_socket(cfg, robot, res, T_target, socket)
         _xyz, _rpy = matrix_to_xyzrpy(T_target)
         log.info('6D POSE: the socket at %s mm in base_link -> target %r at xyz %s mm, rpy %s deg.',
@@ -6395,10 +6586,22 @@ def build_and_run(cfg, robot, camera, args, task=None):
             if robot.arm.dry_run or no_prompts:
                 ans = ''
             else:
-                ans = ask('\n[HAND LOAD] %sPut the plug between the pads (as the CAD on the tool in the live view), '
-                          'hold it there.\n    Enter to CLOSE the gripper (q to abort): '
+                # HELD BY THE CABLE (pickup.cable_grasp; 2026-11-23: a USB plug hand-loaded by its body, the pads on the
+                # overmold, sat ~50 mm short of the belief and no in-hand estimate found it): say where the pads go
+                _cg = cfg.get_path('pickup.cable_grasp') or {}
+                _where = ('the pads on the CABLE, %.0f mm behind the plug\'s body (not on the body), the plug pointing '
+                          'out %.0f deg off the flange axis' % (float(_cg.get('distance_mm', 0.0)),
+                                                                float(np.degrees(np.arccos(np.clip(ax[2], -1.0, 1.0)))))
+                          if _cg.get('enabled', False) else
+                          'the pads on the plug\'s black BODY, their middle %.0f mm ahead of where the cable leaves it '
+                          '(~24 mm of plug -- the body\'s front and the metal shell -- showing past them; not pushed in '
+                          'to the shell), the plug pointing out %.0f deg off the flange axis'
+                          % (float(np.asarray(cfg.get_path('pickup.fingertip_in_connector.xyz_mm') or [20.0])[0]),
+                             float(np.degrees(np.arccos(np.clip(ax[2], -1.0, 1.0))))))
+                ans = ask('\n[HAND LOAD] %sPut the plug between the pads -- %s, as the CAD on the tool in the live view '
+                          '-- and hold it there.\n    Enter to CLOSE the gripper (q to abort): '
                           % ('THE LAST INSERTION FOUND IT THE WRONG WAY UP -- TURN IT OVER (half a turn about its own '
-                             'axis).\n    ' if _flip[0] else ''))
+                             'axis).\n    ' if _flip[0] else '', _where))
             _flip[0] = False
             if ans is not None and ans.strip().lower() in ('q', 'quit'):
                 return camp.fail('stopped at the hand load by the operator', 'abort', **_hand())
@@ -6730,7 +6933,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
             _sock = P6.socket_part(cfg)
             online[0] = OnlinePoses(cfg, robot, sock_tracker, conn_tracker, socket_obj[0], T_ftip_conn,
                                     T_junction_conn,
-                                    lambda T: P6.target_from_socket(T, T_junction_conn, socket=_sock))
+                                    lambda T: target_from_socket(T, _sock))
             robot.arm.reference_correction = online[0]
             log.info('6D ONLINE: the socket and the connector in the hand are estimated through contact; the '
                      'insertion follows them (at most %s mm / %s deg for the socket, %s mm / %s deg in the hand, '
@@ -6764,7 +6967,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
                  '' if not _hid else '; %d frames with the socket hidden by the tool not estimated from' % _hid)
         if s_mm > 1e-6 or s_deg > 1e-6:
             socket_obj[0] = np.asarray(T_s, dtype=float)
-            _anchor_target(P6.target_from_socket(T_s, T_junction_conn, socket=P6.socket_part(cfg)))
+            _anchor_target(target_from_socket(T_s, P6.socket_part(cfg)))
         if h_mm > 1e-6 or h_deg > 1e-6:
             T_ftip_conn = np.asarray(F, dtype=float)
             T_tool0_conn = robot.T_tool0_fingertip @ T_ftip_conn
@@ -6870,7 +7073,7 @@ def build_and_run(cfg, robot, camera, args, task=None):
                             'max_socket_mm/_deg; the socket pose stays.', n, 1000.0 * s_lin, np.degrees(s_ang))
             else:
                 socket_obj[0] = socket_obj[0] @ D
-                _anchor_target(P6.target_from_socket(socket_obj[0], T_junction_conn, socket=P6.socket_part(cfg)))
+                _anchor_target(target_from_socket(socket_obj[0], P6.socket_part(cfg)))
                 moved = True
                 log.info('RE-AIM %d: the socket moves %.2f mm / %.2f deg to %d agreeing estimates.', n,
                          1000.0 * s_lin, np.degrees(s_ang), got[1])
@@ -6975,6 +7178,26 @@ def build_and_run(cfg, robot, camera, args, task=None):
                         engage_missed = True
                     else:
                         success = en_status in ('force', 'travel')
+                        # THE PLUG MUST BE IN, NOT ON THE FACE (engage.min_travel_in_mm, engage.min_depth_mm). NOT the
+                        # push home's own travel: a plug the engage took near the floor stops it at once (the dry cell)
+                        shallow = en_min_depth_mm is not None and not (en_depth >= en_min_depth_mm)
+                        t_in = _engage_extra.get('travel_in_mm')
+                        # (not when the way-up probe found it captured AT the seat: a socket that met it with nothing
+                        # before the floor puts the contact at the floor -- in the dry cell's frictionless jack)
+                        at_seat = (_engage_extra.get('way_up') or {}).get('verdict') == 'in'
+                        short = (en_min_in_mm is not None and t_in is not None and not (t_in >= en_min_in_mm)
+                                 and not at_seat)
+                        if t_in is not None:
+                            t.data['travel_in_mm'] = round(float(t_in), 2)
+                        if success and (shallow or short):
+                            why = ('ENGAGE ON THE FACE: %s' % ' and '.join(
+                                w for w in ('it ended %+.2f mm past the target, under assembly.engage.min_depth_mm %+.1f'
+                                            % (en_depth, en_min_depth_mm) if shallow else '',
+                                            'it went %.2f mm in since the contact, under assembly.engage.min_travel_in_mm '
+                                            '%.1f' % (t_in, en_min_in_mm) if short else '') if w))
+                            log.error('%s -- the plug is not in the socket. Treating this as a FAILED engagement.', why)
+                            en_status, success, engage_missed = 'shallow', False, True
+                            t.data['insert_status'] = en_status
                     est_rows.append({'attempt': 'engage' if not n_reaim else f'engage re-aim {n_reaim}',
                                      'status': en_status, 'depth_mm': en_depth, 'success': bool(success)})
                     if not (engage_missed and ra_on and n_reaim < ra_tries) or en_status == 'wrong_way':
@@ -6991,7 +7214,8 @@ def build_and_run(cfg, robot, camera, args, task=None):
                 rl_status, rl_info = rl_insertion()
                 last_ref = robot.tool0()
                 success = rl_status == 'seated'
-                engage_missed = rl_status in ('timeout', 'turn', 'box')   # (box: the USB policy's plug left its box)
+                engage_missed = rl_status in ('timeout', 'turn', 'box', 'shallow')   # (box: the USB policy's plug left
+                #                                                             its box; shallow: the depth rule)
                 why = f'the RL insertion ended {rl_status}'
                 t.data.update(insert_status=rl_status, insert_depth_mm=rl_info.get('advance_mm', 0.0))
                 est_rows.append({'attempt': 'rl', 'status': rl_status, 'depth_mm': rl_info.get('advance_mm', 0.0),

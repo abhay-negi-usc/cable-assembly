@@ -1,0 +1,26 @@
+# Depth-scale check and calibration: python -m cable_assembly.apps.depth_scale_check [--cell <bench>]
+# See the app's docstring. The hand-eye calibration's sheet and start pose; the arm and the camera only.
+# Writes result.yaml with `camera: depth_correction: {gain, offset_per_m}` for the cell's yaml.
+
+cell: iiwa14_bench
+
+depth_scale_check:
+  dictionary: DICT_4X4_50
+  marker_size_mm: 42.8        # calipered (the user, 2026-11-23)
+  marker_sizes_mm: {}
+  marker_ids: [36, 37, 38, 39, 40, 42, 43, 44, 45, 46]   # 41 is printed twice: out
+  start_joints_deg: [116, 37, -98, -89, 30, 82, 16]      # the hand-eye calibration's; null = start where the arm is
+  # the camera's distance from the sheet, along its normal (mm), far to near. The socket is seen from ~250-360, the
+  # held plug from ~180 (too near to face the sheet with the gripper on: the nearest that clears is ~200)
+  distances_mm: [550, 480, 420, 360, 320, 280, 250, 225, 205]
+  shifts: [0, 40]             # the disparity shifts measured (0: camera default; 40: the in-hand step's)
+  shift_margin: 0.9           # a shift is used only inside 0.9 of its range (40: ~155-495 mm)
+  frames: 5                   # exposures a view; their per-pixel median is its depth
+  min_markers: 3
+  erode_px: 4                 # the markers' hull, shrunk: no edge pixels
+  truth: arm                  # arm (the sheet fitted in base over every view) | pnp (each view's own markers)
+  raw: true                   # measure RAW depth (a configured camera.depth_correction is switched off); false: verify it
+  speed_scale: 0.3
+  guard_force_n: 15.0
+  settle_s: 0.8
+  min_clearance_mm: 30.0      # the tool above the sheet, at every pose and along every move

@@ -75,6 +75,7 @@ class Stream:
         self._rejected = set()
         self._ignored = set()  # senders ignored while another held the view
         self._behind = collections.deque(maxlen=30)  # how old the sample shown was, s
+        self.listeners = []  # called with every accepted sample (the wrench window's history), not only the newest
 
     def poll(self):
         """Drain the socket, keep the newest sample this model can show. True if one arrived."""
@@ -108,6 +109,13 @@ class Stream:
                       f"{' (a DRY RUN)' if msg.get('dry_run') else ''}", flush=True)
                 self._ignored.discard(addr)
             self.latest, self.sender, self.t_rx = msg, addr, now
+            for fn in self.listeners:
+                try:
+                    fn(msg, now)
+                except Exception as exc:  # noqa: BLE001 -- a listener's failure is its own
+                    print(f"[live] a sample listener failed: {exc}", flush=True)
+                    self.listeners.remove(fn)
+                    break
             self._arrivals.append(now)
             got = True
 

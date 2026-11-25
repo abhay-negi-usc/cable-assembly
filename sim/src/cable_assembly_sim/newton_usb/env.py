@@ -39,7 +39,7 @@ import numpy as np
 import torch
 import warp as wp
 
-from .model import (DETENT_TOP_Z, GRASP_Z, PAD_HALF, PANEL_TOP_Z, SHELL_TOP_Z, TIP_DEPTH, ModelCfg, UsbModel, build,  # model first
+from .model import (DETENT_TOP_Z, GRASP_Z, PAD_HALF, PANEL_TOP_Z, PLUG_DY, SHELL_TOP_Z, TIP_DEPTH, ModelCfg, UsbModel, build,  # model first
                     make_solver, pad_offsets)
 from cable_assembly_sim.newton_bnc.env import (euler_xyz_to_rot, rot_to_euler_xyz, rot_to_rotvec, rot_x, rot_y,
                                                rot_z, rotvec_to_rot, sym, uniform, wrap)
@@ -219,6 +219,18 @@ class EnvCfg:
     detent: bool = True
 
     # The grasp slipping (off: the plug is fixed in the hand, the in-hand error constant through an episode).
+    # THE IIWA BENCH'S CONDITIONS (2026-11-24, P1 by the overmold; the robot side: cable_assembly/skills/
+    # rl_usb_insertion.py). Defaults: as before.
+    turn_scale: float = 1.0
+    """The rotation actions APPLIED x this (the policy still observes its own raw action, as the bench's runner logs
+    it): 0 = the turns frozen, as on the bench (the iiwa's wrist could not follow the policy's step-to-step turns)."""
+    obs_torque: str = "measured"
+    """The actor's torque inputs: measured (the drive's, noisy, biased) or synth -- the measured FORCE at the plug's
+    tip x its lever about the hand, r_tip x F (the bench's option: the iiwa's own moment estimate at the plug is 10-50x
+    the physical one in contact)."""
+    force_budget: float = 0.0
+    """[N] 0: off. The target may lead the believed plug down the socket axis by at most (force_budget - the
+    measured push) / k, backing off by the excess once over (the bench's runner: assembly.rl_usb.force_limit_n)."""
     slip: bool = False
     """The plug slips in the pads when the hand's load exceeds their friction (env._slip): the force in the
     jaws' plane (across the plug, along it) and the twist about the closing axis share an elliptic limit,
@@ -482,6 +494,9 @@ class UsbNewtonEnv:
             a[:, 2] = (a[:, 2] - cfg.base_push).clamp(-1.0, 1.0)
         if cfg.domain.action_delay[1] > 0:
             a, self.a_prev = torch.where(self.delay[:, None], self.a_prev, a), a
+        if cfg.turn_scale != 1.0:   # the bench's turn cap (self.actions, observed, stays the raw action)
+            a = a.clone()
+            a[:, 3:6] = a[:, 3:6] * cfg.turn_scale
 
         self._apply_action(a)
         self._set_detent()
@@ -570,6 +585,11 @@ class UsbNewtonEnv:
             ang = torch.linalg.vector_norm(st, dim=-1, keepdim=True)
             scale = ((cfg.max_torque / self.k_rot)[:, None] / ang.clamp_min(1e-9)).clamp(max=1.0)
             self.R_tgt = rotvec_to_rot(st * scale) @ self.R_X @ self.R_E.mT
+        if cfg.force_budget > 0.0:   # the bench's force budget, from the last measured push (see EnvCfg)
+            ez = self.R_obs[:, :, 2]
+            z_t = ((self.p_tgt - self.p_obs) * ez).sum(-1)
+            z_min = ((self.p_bel - self.p_obs) * ez).sum(-1) + (self.meas_push - cfg.force_budget) / self.k_lin
+            self.p_tgt = self.p_tgt + ez * (z_min - z_t).clamp_min(0.0)[:, None]
         if math.isfinite(cfg.max_force):
             # The arm spring's stretch at this target, capped at max_force / K. Isotropic: under a capped push the
             # hand gives laterally too, which is what lets the plug centre itself on the lead-in (capping the axial
@@ -606,6 +626,10 @@ class UsbNewtonEnv:
         t_obs = (Ro @ w[:, 3:6, None])[..., 0]
         noise = torch.randn(n, 6, device=dev) * torch.tensor([cfg.wrench_noise[0]] * 3 + [cfg.wrench_noise[1]] * 3, device=dev)
         meas = torch.cat((f_obs, t_obs), -1) + noise + self.wrench_bias
+        if cfg.obs_torque == "synth":   # r_tip x F about the hand, in the observed socket's axes (see EnvCfg)
+            r_p = torch.tensor([0.0, PLUG_DY, -TIP_DEPTH - GRASP_Z], device=dev)
+            r = (Ro @ (self.R_bel @ r_p)[..., None])[..., 0]
+            meas = torch.cat((meas[:, 0:3], torch.linalg.cross(r, meas[:, 0:3])), -1)
         self.meas_push = -meas[:, 2]
         frame = torch.cat((p_rel / 0.01, rot6, meas[:, 0:3] / 10.0, meas[:, 3:6] / 0.2), -1)
         self.hist = torch.cat((self.hist[:, 1:], frame[:, None]), 1)

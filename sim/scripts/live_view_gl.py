@@ -40,6 +40,11 @@ in view, coloured by the state (green running, amber recovering, yellow waiting,
 intervention unfolds it again. Inside: what is happening, the trial and its counts, the last failure, and the
 tree -- every composite a collapsible node, every step coloured by its status with its time and how often
 it succeeded / failed ("follow" keeps the path to the running step open). src/cable_assembly_sim/bt_window.py.
+
+THE WRENCH (the user, 2026-11-23): a collapsible window "Wrench (tared)" -- the arm's tared contact wrench as the task
+streams it (live_view.py `wrench`, tared whenever the task tares), Fx/Fy/Fz/|F| and Tx/Ty/Tz over the last 5-60 s, in
+tool0 or base_link axes, with pause and clear; its title bar keeps |F| in view when folded.
+src/cable_assembly_sim/wrench_window.py.
 """
 
 import argparse
@@ -86,6 +91,7 @@ from cable_assembly_sim.assets import CABLE_ASSEMBLY_SIM_ASSETS_DIR  # noqa: E40
 from cable_assembly_sim.assets.iiwa14 import ARM_JOINTS, GRIPPER_JOINT_SIGNS, HOME_DEG  # noqa: E402
 from cable_assembly_sim import rgbd  # noqa: E402
 from cable_assembly_sim.bt_window import BehaviorTreeWindow  # noqa: E402
+from cable_assembly_sim.wrench_window import WrenchWindow  # noqa: E402
 from cable_assembly_sim.live import FRAMES_PORT, FrameReceiver, LatestImage, NamedImages, Overlays, Stream, check_gpu, finger_rad, load_cell  # noqa: E402
 
 # This viewer's GPU memory, GiB, measured: 386 MiB for its OpenGL window and buffers; no CUDA context.
@@ -493,6 +499,10 @@ def main():
         viewer.register_ui_callback(NamedImageWindows(named).draw, position="free")
     # THE TASK'S BEHAVIOR TREE, collapsible: its title bar keeps the mode and state in view when folded
     viewer.register_ui_callback(BehaviorTreeWindow(overlays).draw, position="free")
+    # THE TARED WRENCH, live (the user, 2026-11-23): every sample's `wrench`, plotted in a collapsible window
+    wrench = WrenchWindow()
+    stream.listeners.append(wrench.put)
+    viewer.register_ui_callback(wrench.draw, position="free")
     print(f"[live] {cell_path}: floor at {bench_z * 1000:.1f} mm. Listening on udp://{args.bind}:{port}"
           f"{'' if frames is None else ' and, for camera frames, ' + frames.address}; "
           f"start the task (live_view.enabled) in any order.", flush=True)
@@ -510,6 +520,7 @@ def main():
         overlays.clear()
         latest.clear()
         named.clear()
+        wrench.clear()
         finger = 0.0
         q[:] = q_start
         joint_q.assign(q)

@@ -261,3 +261,51 @@ def check_drift(frames, cfg, tol_mm=0.5, tol_deg=0.2):
             log.warning('frames.yaml %r differs from config section %r by %.2f mm / %.2f deg -- '
                         'the Robot facade uses the SECTION; align them.', name, section, d_mm, d_deg)
     return drifted
+
+
+def write_target(path, name, T, note=()):
+    """Record `T` (base_link <- `name`, 4x4) as targets.<name> in the frames yaml at `path`, IN PLACE: every comment
+    and every other entry kept, only the entry's xyz_mm / rpy_deg lines replaced (added at the end of targets: if it
+    has none). `note` (lines) goes in a comment above the entry, after which the old value is kept as one comment
+    line. Read back and checked before it returns; returns the old pose (None if there was none).
+
+    Used by the teach step (usb_assembly_rl --teach): the plug hand-guided home, the mate written here."""
+    import re
+
+    old = load_targets(path=path).get(name)
+    xyz, rpy = matrix_to_xyzrpy(np.asarray(T, dtype=float))
+    xyz_s = '[%s]' % ', '.join('%.3f' % (1000.0 * v) for v in xyz)
+    rpy_s = '[%s]' % ', '.join('%.4f' % v for v in np.degrees(rpy))
+    with open(path) as fh:
+        lines = fh.read().split('\n')
+    top = [i for i, ln in enumerate(lines) if re.match(r'^[A-Za-z_]\w*\s*:', ln)]
+    try:
+        t0 = next(i for i in top if re.match(r'^targets\s*:', lines[i]))
+    except StopIteration:
+        raise ValueError(f'{path}: no targets: section') from None
+    t1 = next((i for i in top if i > t0), len(lines))
+    head = ['  # ' + s for s in note]
+    if old is not None:
+        ox, orpy = matrix_to_xyzrpy(old)
+        head.append('  # (was xyz_mm [%s], rpy_deg [%s])' % (', '.join('%.2f' % (1000 * v) for v in ox),
+                                                             ', '.join('%.2f' % v for v in np.degrees(orpy))))
+    entry = [f'  {name}:', f'    xyz_mm:  {xyz_s}', f'    rpy_deg: {rpy_s}']
+    at = next((i for i in range(t0 + 1, t1) if re.match(r'^  %s\s*:\s*$' % re.escape(name), lines[i])), None)
+    if at is None:
+        end = t1
+        while end - 1 > t0 and not lines[end - 1].strip():
+            end -= 1
+        lines[end:end] = head + entry
+    else:
+        j = at + 1
+        while j < t1 and (re.match(r'^    \S', lines[j]) or not lines[j].strip() and j + 1 < t1
+                          and re.match(r'^    \S', lines[j + 1])):
+            j += 1
+        lines[at:j] = head + entry
+    with open(path, 'w') as fh:
+        fh.write('\n'.join(lines))
+    got = load_targets(path=path)[name]
+    if np.abs(got - np.asarray(T, dtype=float)).max() > 1e-5:
+        raise ValueError(f'{path}: targets.{name} read back {got} after writing {T}')
+    log.info('targets.%s written to %s: xyz_mm %s, rpy_deg %s.', name, path, xyz_s, rpy_s)
+    return old

@@ -216,6 +216,17 @@ def target_from_socket(T_base_socket, T_junction_connector, up=(0.0, 0.0, 1.0), 
     return J @ np.asarray(T_junction_connector, dtype=float)
 
 
+def socket_from_target(T_base_target, T_junction_connector, socket=SOCKET, target_offset_mm=None):
+    """The socket's CAD pose a target (the seated plug's connector frame) stands for: target_from_socket inverted,
+    with the run's pose6d.target_offset_mm (its frame, x into the socket) taken off first -- so a recorded / taught
+    mate maps to the socket the 6D target would be built from."""
+    from ..transforms import inverse, translation_matrix
+    T = np.asarray(T_base_target, dtype=float)
+    if target_offset_mm is not None and np.any(target_offset_mm):
+        T = T @ inverse(translation_matrix(np.asarray(target_offset_mm, dtype=float) / 1000.0))
+    return T @ inverse(np.asarray(T_junction_connector, dtype=float)) @ inverse(seated_junction_in_socket(socket))
+
+
 def belief_from_plug(T_ftip_plug, T_junction_connector, T_ftip_conn_belief, part=PLUG):
     """The in-hand belief -- the connector frame in the fingertip's -- from the plug's pose measured
     in the fingertip's frame: its axis and position as measured; its turn about the axis, which a
@@ -523,11 +534,16 @@ _STARTING = threading.Lock()             # one start, however many threads ask d
 
 
 def service(cfg):
-    """The run's one estimator process, started on first use (or by preload)."""
+    """The run's one estimator process, started on first use (or by preload). With pose6d.socket_method foundationpose
+    (perception/foundationpose_socket.py; the user, 2026-11-23): wrapped, the socket's estimates from a prior made by
+    FoundationPose -- the rest this one's."""
     global _SERVICE
     with _STARTING:
         if _SERVICE is None:
             _SERVICE = Pose6DService(cfg)
+            if str(cfg.get_path('pose6d.socket_method') or 'rag').strip().lower() == 'foundationpose':
+                from .foundationpose_socket import SocketService
+                _SERVICE = SocketService(_SERVICE, cfg)
             atexit.register(shutdown)
         return _SERVICE
 

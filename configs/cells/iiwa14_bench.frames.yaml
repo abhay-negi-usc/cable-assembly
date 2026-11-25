@@ -10,9 +10,9 @@ frames:
     xyz_mm:  [0.0, 0.0, 182.0]
     rpy_deg: [180.0, 0.0, 180.0]
 
-  camera:                        # mirrors hand_eye in the cell (the D435i on the lab's mount, 2026-11-13: a PRIOR -- see there)
-    xyz_mm:  [-70.33, -2.47, 25.47]
-    rpy_deg: [-14.25, 0.05, -89.35]
+  camera:                        # mirrors hand_eye in the cell (the D435i on the lab's mount: MEASURED 2026-11-23 -- see there)
+    xyz_mm:  [-69.00, -2.21, 22.86]
+    rpy_deg: [-14.788, 1.221, -89.597]
 
   grasp:
     xyz_mm:  [0.0, 0.0, 0.0]
@@ -80,8 +80,11 @@ targets:
   # WHAT IT IS FOR: it tells the search WHICH of the look-alike sockets is the USB one (the first view refines
   # from it; an estimate over assembly.visual_target.max_shift_mm/_deg from it is refused) and WHICH WAY UP it is
   # (assembly.visual_target.half_turn_from_recorded). Good to ~5 mm.
+  # TAUGHT 2026-11-20 18:29 (usb_assembly_rl --teach): the plug hand-guided home, the flange measured, times the in-hand belief.
+  # It was [5.3, -9.54, 0.6] mm / [-0.09, 0.24, -0.18] deg (rpy) from the run's socket (pose6d), in that socket's axes.
+  # (was xyz_mm [814.27, 223.92, 270.74], rpy_deg [0.08, -0.95, -1.80])
   usb_connector:
-    xyz_mm:  [814.27, 223.92, 270.74]
-    rpy_deg: [0.08, -0.95, -1.80]
+    xyz_mm:  [815.314, 226.328, 272.045]
+    rpy_deg: [-0.1895, -1.9079, -6.4398]
 
 marker_rigs: {}

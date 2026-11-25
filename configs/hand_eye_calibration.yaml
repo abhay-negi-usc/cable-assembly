@@ -9,14 +9,17 @@ hand_eye_calibration:
   # AprilTag families as dictionaries (DICT_APRILTAG_16h5 / 25h9 / 36h10 / 36h11); set the sheet's own.
   # The ArUco sheet before it: DICT_4X4_50, ids 36-46, 42.8 mm ({41: 39.9}) -- the D415's depth read
   # 42.65-43.10 (median 42.78) after 40.25 had put the camera 25 mm off along its line of sight.
-  dictionary: DICT_APRILTAG_36h11
-  # Every marker's side, unless listed below: THE BLACK SQUARE'S OUTER EDGE, edge to edge (for tag36h11
-  # 8 of the tag's 10 cells -- a size quoted for the whole tag with its white border is 1.25x this). It
-  # sets the camera's distance along its line of sight, which the sweep cannot check -- MEASURE the print.
-  marker_size_mm: 36.2
+  # 2026-11-23: THE ArUco SHEET IS BACK ON THE BENCH (checked on a D435i frame: every dictionary tried, only the 4x4 ones
+  # read it): DICT_4X4_50, 12 markers, ids 36-46 with 41 PRINTED TWICE at two sizes -- left out (the app keys by id).
+  # Sizes from the D435i's depth (the sheet 552 mm away, its plane 1.2 mm rms): 41.3-42.1 mm, median ~41.5 (the small
+  # 41: 38.8) -- the D415's depth read 42.8 ({41: 39.9}): the two cameras' depth disagree by ~3%. MEASURE THE PRINT
+  # WITH CALIPERS and set marker_size_mm to it (the black square's outer edge) -- done: 42.8 mm.
+  dictionary: DICT_4X4_50
+  marker_size_mm: 42.8        # MEASURED with calipers (the user, 2026-11-23): 42.8 -- the D415's depth was right; the
+                              # D435i's read 41.5 (~3% short, at 552 mm)
   marker_sizes_mm: {}         # per id, for a marker printed at another size
-  marker_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]   # the AprilTag sheet's; null = every marker seen
-                              # (all must lie still on the bench)
+  marker_ids: [36, 37, 38, 39, 40, 42, 43, 44, 45, 46]   # 41 is printed twice: out
+  # THE APRILTAG SHEET (2026-11-12, not on the bench now): DICT_APRILTAG_36h11, 36.2 mm, ids 0-15.
   start_joints_deg: [116, 37, -98, -89, 30, 82, 16]   # the user's, 2026-11-12 (the sheet moved to +y); null =
                               # start where the arm is. NOT [28, 7, ...]: A2 near 0 is the shoulder singularity, and
                               # a 12 deg tilt swung A1/A3 ~50/70 deg, which the torque-based force read as 15 N

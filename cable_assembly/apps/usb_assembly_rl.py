@@ -6,6 +6,7 @@ by sim/scripts/newton_usb_export_npz.py --all; the runner: skills/rl_usb_inserti
     python -m cable_assembly.apps.usb_assembly_rl --cell iiwa14_bench --variant D2 --hand-load --target taught
     python -m cable_assembly.apps.usb_assembly_rl --cell iiwa14_bench --variant D2 --hand-load --offset-mm 4 0 0
     python -m cable_assembly.apps.usb_assembly_rl --cell iiwa14_bench --variant P1 --hand-load --trials 5
+    python -m cable_assembly.apps.usb_assembly_rl --cell iiwa14_bench --teach --hand-load
 
 THE SAME TASK AS usb_assembly (localize the receptacle, the plug in the hand -- --hand-load: you put the CABLE
 between the pads, Enter closes them, the in-hand estimate measures it --, the stand-off, then the POLICY from the
@@ -25,9 +26,22 @@ of yours (yours, after, win):
   --offset-mm X Y Z / --offset-deg R P Y   the socket the policy believes in, moved in its own axes (x across the
                    plug's width, y across its thickness, z out of the receptacle): the injected error of rung R3
   --max-s S        end the run after S seconds (default: the variant's training episode)
-  --wrench-torque zero   the torque inputs of the observation zeroed (D1, D2: when the bench's torque noise swamps them)
+  --wrench-torque M  the torque inputs of the observation: zero, or synth (the measured force at the plug's tip times
+                   its lever: the iiwa's own moment estimate at the plug is 10-50x off in contact, 2026-11-24)
+  --teach          NO POLICY: TEACH THE MATE that --target taught runs to. The same run to the RL start above the
+                   socket (the 6D estimate), then the arm HAND-GUIDED (no spring, a damper, about the plug): push the
+                   gripper until the plug is home, let go, Enter; the connector there (the measured flange times the
+                   in-hand belief) is written, if you say so, as the frames file's targets.usb_connector (comments
+                   kept, the old value in one). Then release and back off as after a seat. Its distance from the 6D
+                   estimate is one M2 sample (teach.json in the trial folder). --variant only picks the grasp (default
+                   P1: by the overmold, the stiffest to push with).
 
-Never with --reaim: the 20 deg grasp leaves the re-aim's back-out no joint margin (usb_assembly.yaml's IK table).
+Never with --reaim: the 20 deg grasp leaves the re-aim's back-out no joint margin (usb_assembly.yaml's IK table). For
+the same reason the escape after the release keeps only its first leg (the fingers straight back off the cable):
+assembly.clocking_retract.target_distance_mm=0.
+
+SEATED? You say (assembly.rl_usb.verdict: operator): the run goes its whole episode, then the app asks. The arm alone
+cannot tell for the cable policies (skills/rl_usb_insertion.py).
 """
 
 import argparse
@@ -45,16 +59,26 @@ def with_defaults(argv):
     """The wrapper's own flags turned into `--set`s, in FRONT of the rest (so the operator's own --set wins)."""
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument('--variant', choices=('V0',) + CABLE + PLUG, default=None)
-    p.add_argument('--wrench-torque', choices=('keep', 'zero'), default=None)
+    p.add_argument('--wrench-torque', choices=('keep', 'zero', 'synth'), default=None)
     p.add_argument('--in-hand', choices=('frozen', 'tracked'), default=None)
     p.add_argument('--target', choices=('pose6d', 'taught'), default=None)
     p.add_argument('--offset-mm', type=float, nargs=3, default=None)
     p.add_argument('--offset-deg', type=float, nargs=3, default=None)
     p.add_argument('--max-s', type=float, default=None)
+    p.add_argument('--teach', action='store_true')
     a, rest = p.parse_known_args(argv)
     if '--reaim' in rest or any(x.startswith('--reaim=') for x in rest):
         sys.exit('usb_assembly_rl: no --reaim -- the 20 deg grasp leaves its back-out no joint margin.')
-    sets = ['assembly.insertion_mode=rl', 'assembly.engage.reaim.enabled=false']
+    # (the escape after the release: only the first leg, the open fingers 100 mm straight back off the cable -- at the
+    # 20 deg grasp the second, 100 or even 30 mm back along the connector -X, leaves the iiwa's reach: dry run,
+    # 2026-11-19; the end reset takes the arm home from there)
+    sets = ['assembly.insertion_mode=rl', 'assembly.engage.reaim.enabled=false',
+            'assembly.clocking_retract.target_distance_mm=0']
+    if a.teach:
+        if a.offset_mm or a.offset_deg or a.target == 'taught':
+            sys.exit('usb_assembly_rl: --teach goes to the 6D estimate, with no offset -- it records the mate.')
+        a.variant = a.variant or 'P1'
+        sets.append('assembly.rl_usb.teach=true')
     if a.variant is None:
         sys.exit('usb_assembly_rl: --variant is required (%s)' % ', '.join(('V0',) + CABLE + PLUG))
     if a.variant == 'V0':

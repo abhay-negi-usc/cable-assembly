@@ -276,3 +276,207 @@ def test_a_dry_run_of_the_policy_never_touches_and_times_out():
     S = T0 @ T_tool0_sp @ translation_matrix([0.0, 0.0, -0.03])   # the socket 30 mm below the believed plug
     status, info = RU.run(robot, pol, S, T_tool0_sp, {'max_s': 1.0, 'guard_force_n': 10.0})
     assert status == 'timeout' and info['steps'] == 20 and info['h_touch_mm'] is None
+
+
+# ------------------------------------------------------------------------------------------------- the teach step
+def test_write_target_replaces_one_entry_and_keeps_every_comment(tmp_path):
+    import shutil
+
+    from cable_assembly import tool_frames as TF
+    src = os.path.join(os.path.dirname(__file__), '..', 'configs', 'cells', 'iiwa14_bench.frames.yaml')
+    p = str(tmp_path / 'frames.yaml')
+    shutil.copy(src, p)
+    before = open(p).read().split('\n')
+    targets0, frames0 = TF.load_targets(path=p), TF.load_frames(path=p)
+    T = xyzrpy_to_matrix([0.81234, 0.22345, 0.27056], np.radians([1.5, -2.25, 178.0]))
+    old = TF.write_target(p, 'usb_connector', T, ['TAUGHT test'])
+    assert np.allclose(old, targets0['usb_connector'])
+    after = open(p).read().split('\n')
+    targets1 = TF.load_targets(path=p)
+    assert np.abs(targets1['usb_connector'] - T).max() < 1e-5
+    assert all(np.allclose(targets1[k], v) for k, v in targets0.items() if k != 'usb_connector')
+    assert all(np.allclose(TF.load_frames(path=p)[k], v) for k, v in frames0.items())
+    comments = lambda ls: [ln for ln in ls if ln.strip().startswith('#')]          # noqa: E731
+    new = [c for c in comments(after) if c not in comments(before)]
+    assert len(comments(after)) == len(comments(before)) + 2 and set(comments(before)) <= set(comments(after))
+    assert 'TAUGHT test' in new[0] and '(was xyz_mm' in new[1]
+    assert len(after) == len(before) + 2
+    TF.write_target(p, 'usb_connector', T @ translation_matrix([0.001, 0, 0]), ['again'])   # twice: still one entry
+    assert sum(ln.strip() == 'usb_connector:' for ln in open(p).read().split('\n')) == 2      # frames: + targets:
+    assert np.abs(TF.load_targets(path=p)['usb_connector'] - T @ translation_matrix([0.001, 0, 0])).max() < 1e-5
+
+
+class GuidedArm:
+    """An arm the operator pushes: wrench_fn(k) the force ON the tool (base_link) applied at the guide's point (and,
+    with 6 values, a moment about that point), k the servo cycle; the commanded pose is where it is."""
+    dry_run, compliance = False, 'admittance'
+
+    def __init__(self, wrench_fn, p_tool0_point):
+        self.T, self.k, self.wrench_fn, self.p = np.eye(4), 0, wrench_fn, np.asarray(p_tool0_point, dtype=float)
+        self.T[:3, 3] = [0.6, 0.1, 0.4]
+
+    def zero_ft(self, **_):
+        pass
+
+    def tcp_pose(self):
+        return self.T.copy()
+
+    def wrench(self):
+        w = np.asarray(self.wrench_fn(self.k), dtype=float)
+        f, m = w[:3], (w[3:] if len(w) == 6 else np.zeros(3))
+        return np.concatenate([f, m + np.cross(self.T[:3, :3] @ self.p, f)])   # the moment at tool0
+
+    def servo_l(self, T, *a):
+        self.T, self.k = np.array(T, dtype=float), self.k + 1
+
+    def servo_stop(self):
+        pass
+
+
+WARM = 62                                          # the admittance's warm-up: 0.5 s of 125 Hz cycles, held still
+
+
+def guided(wrench_fn, answer_after=300, answer='', **guide):
+    import time as _t
+    from types import SimpleNamespace
+    F = translation_matrix([0.0, -0.03, 0.15])                  # the plug's frame in tool0
+    arm = GuidedArm(wrench_fn, F[:3, 3])
+
+    def wait():
+        while arm.k < answer_after:
+            _t.sleep(0.001)
+        return answer
+    T0 = arm.tcp_pose()
+    status, T1, info = RU.hand_guide(SimpleNamespace(arm=arm), F, wait, {'max_mm': 20.0, **guide})
+    return status, T0, T1, info
+
+
+def test_the_hand_guide_follows_a_push_at_its_capped_speed_and_stops_when_let_go():
+    status, T0, T1, info = guided(lambda k: [0.0, 0.0, -13.0] if k < WARM + 88 else [0.0, 0.0, 0.0])
+    d = T1[:3, 3] - T0[:3, 3]
+    # 11.5 N over the deadband at 400 N s/m is 29 mm/s, capped at 15: 88 cycles of 8 ms -> 10.6 mm, then still
+    assert status == 'done' and abs(d[2] + 0.0106) < 0.0003 and np.abs(d[:2]).max() < 1e-9
+    status, T0, T1, _ = guided(lambda k: [0.0, 0.0, -3.5] if k < WARM + 100 else [0.0, 0.0, 0.0])
+    assert abs(T1[2, 3] - T0[2, 3] + 0.8 * 2.0 / 400.0) < 2e-4         # under the cap: 2 N over / 400 for 0.8 s
+
+
+def test_the_hand_guide_ignores_the_deadband_and_clamps():
+    status, T0, T1, _ = guided(lambda k: [1.2, 0.0, 0.0])         # under 1.5 N: the estimate's error, not a push
+    assert status == 'done' and np.allclose(T1, T0)
+    status, T0, T1, _ = guided(lambda k: [0.0, 30.0, 0.0], answer_after=2000)
+    assert abs(T1[1, 3] - T0[1, 3] - 0.020) < 1e-6               # max_mm
+
+
+def test_the_hand_guide_does_not_turn_unless_asked():
+    push = lambda k: [0.0, 0.0, -10.0, 0.0, 2.0, 0.0] if k < WARM + 100 else [0.0] * 6   # noqa: E731 -- off-centre
+    _, T0, T1, info = guided(push)
+    assert info['turned_deg'] < 1e-6 and np.allclose(T1[:3, :3], T0[:3, :3])
+    _, T0, T1, info = guided(push, free_rotation=True)
+    assert 2.0 < info['turned_deg'] < 2.5                        # capped at 3 deg/s for 0.8 s
+
+
+def test_the_hand_guide_aborts_stops_on_force_and_does_nothing_in_a_dry_run():
+    from types import SimpleNamespace
+    assert guided(lambda k: [0.0, 0.0, 0.0], answer_after=10, answer='q')[0] == 'abort'
+    assert guided(lambda k: [0.0, 0.0, 0.0], answer_after=10, answer=None)[0] == 'abort'
+    assert guided(lambda k: [0.0, 45.0, 0.0], answer_after=20)[0] == 'force'
+    arm = GuidedArm(lambda k: [0, 0, 0], [0, 0, 0])
+    arm.dry_run = True
+    assert RU.hand_guide(SimpleNamespace(arm=arm), np.eye(4), lambda: '')[:2] == ('dry', None)
+
+
+def test_the_wrapper_teach_flag():
+    from cable_assembly.apps import usb_assembly_rl as R
+    kv = R.with_defaults(['--teach', '--cell', 'iiwa14_bench'])
+    assert 'assembly.rl_usb.teach=true' in kv and 'assembly.rl_usb.policy=policies/usb_P1.npz' in kv
+    with pytest.raises(SystemExit):
+        R.with_defaults(['--teach', '--offset-mm', '4', '0', '0'])
+
+
+# ------------------------------------------------------------------------------------------------- the turn cap
+def test_cap_turn_cuts_the_turn_about_the_same_axis_and_keeps_the_position():
+    from cable_assembly.skills.rl_insertion import from_rotvec, rotvec
+    P0 = xyzrpy_to_matrix([0.1, 0.2, 0.3], [0.2, -0.1, 0.4])
+    ax = np.array([1.0, 2.0, -0.5]) / np.linalg.norm([1.0, 2.0, -0.5])
+    P1 = P0.copy()
+    P1[:3, :3] = from_rotvec(ax * math.radians(1.5)) @ P0[:3, :3]
+    P1[:3, 3] += [0.001, -0.0005, 0.0002]
+    P, asked = RU.cap_turn(P0, P1, math.radians(0.4))
+    d = rotvec(P[:3, :3] @ P0[:3, :3].T)
+    assert asked == pytest.approx(math.radians(1.5))
+    assert np.linalg.norm(d) == pytest.approx(math.radians(0.4))
+    assert np.allclose(d / np.linalg.norm(d), ax)
+    assert np.allclose(P[:3, 3], P1[:3, 3])
+    P, asked = RU.cap_turn(P0, P1, math.radians(2.0))   # under the cap: untouched
+    assert asked is None and np.allclose(P, P1)
+
+
+def test_the_bench_config_caps_the_turn():
+    cfg = C.load('usb_assembly', ['cell=iiwa14_bench'])
+    assert cfg['assembly']['rl_usb']['max_turn_deg_step'] == pytest.approx(0.4)
+
+
+# ------------------------------------------------------------------------------------------------- synth torque
+@needs_policy
+def test_synth_torque_is_the_tip_force_times_its_lever_about_the_spring_point():
+    path = [p for p in POLICIES if p.endswith('usb_P1.npz')]
+    if not path:
+        pytest.skip('no P1 export')
+    spec = RU.load_policy(path[0]).spec
+    ts = RU.UsbTaskSpace(spec)
+    ts.torque_mode = 'synth'
+    S = np.eye(4)
+    P = translation_matrix([0.0, 0.0, 0.02])
+    ts.reset(S, P, RU.T_plug_X(spec))
+    lever = float(spec['grasp_z']) - RU.TIP_IN_PLUG[2]           # X up the axis, the tip below the origin
+    # pushed straight up the axis through the tip's centreline: no moment but the shell's 0.46 mm offset's
+    o = ts.observe(P, [0.0, 0.0, 5.0, 9.0, 9.0, 9.0])            # the measured torque (9 N m) is ignored
+    t = o[45 + 12:45 + 15] * 0.2
+    assert np.allclose(t, np.cross(RU.TIP_IN_PLUG - [0, 0, float(spec['grasp_z'])], [0, 0, 5.0]), atol=1e-9)
+    assert abs(t[0]) < 0.003 and abs(t[1]) < 1e-9 and abs(t[2]) < 1e-9
+    # a sideways push at the tip: the lever's moment, about the other horizontal axis
+    ts.reset(S, P, RU.T_plug_X(spec))
+    o = ts.observe(P, [2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    t = o[45 + 12:45 + 15] * 0.2
+    assert t[1] == pytest.approx(-lever * 2.0, abs=1e-6)
+    assert t[2] == pytest.approx(-RU.TIP_IN_PLUG[1] * 2.0, abs=1e-9)   # the shell's centreline 0.46 mm off the axis
+    # the forces themselves untouched
+    assert np.allclose(o[45 + 9:45 + 12] * 10.0, [2.0, 0.0, 0.0])
+
+
+def test_the_wrapper_passes_synth_torque():
+    from cable_assembly.apps import usb_assembly_rl as R
+    argv = R.with_defaults(['--variant', 'P1', '--wrench-torque', 'synth'])
+    assert 'assembly.rl_usb.wrench_torque=synth' in argv
+
+
+def test_the_force_budget_bounds_the_targets_lead_by_the_measured_push():
+    # A fake arm whose measured push is constant: 25 N (over the 12 N budget: the target ABOVE the believed plug by
+    # 1.3 mm) and 8 N (under: the target at most 0.4 mm below it).
+    import math as _m
+    from types import SimpleNamespace
+    path = [p for p in POLICIES if p.endswith('usb_P1.npz')]
+    if not path:
+        pytest.skip('no P1 export')
+    pol = RU.load_policy(path[0])
+    for push, lead_max in ((25.0, -1.3e-3), (8.0, 0.4e-3)):
+        class Arm:
+            dry_run = True
+            def __init__(s): s.T = translation_matrix([0.6, 0.2, 0.4])
+            def tcp_pose(s): return s.T.copy()
+            def wrench(s): return np.zeros(6)
+            def wrench_in(s, *a): return np.array([0.0, 0.0, -push, 0.0, 0.0, 0.0])   # the face pushes the hand out of
+            #                                                                         # the socket: its +z, base -z here
+            def zero_ft(s, *a, **k): return True
+            def servo_l(s, T, *a): s.T = np.array(T)
+            def servo_stop(s): pass
+            def stop(s): pass
+        arm = Arm()
+        Tsp = xyzrpy_to_matrix([0, 0, 0], [_m.pi, 0, 0])            # the plug's z down base -z: the socket axis base z
+        S = arm.T @ Tsp @ translation_matrix([0, 0, -0.031])
+        leads = []
+        RU.run(SimpleNamespace(arm=arm), pol, S, Tsp, {'max_s': 0.3, 'guard_force_n': 100.0, 'force_limit_n': 12.0,
+                                                       'max_turn_deg_step': 0.0},
+               on_step=lambda k, o, a, Pb, Pt, w, ts: leads.append(((np.linalg.inv(S) @ Pb)[2, 3]
+                                                                     - (np.linalg.inv(S) @ Pt)[2, 3])))
+        assert max(leads) <= lead_max + 1e-9, (push, leads)

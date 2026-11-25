@@ -167,6 +167,19 @@ camera:
   # Pose6DService.depth_feasible). The D435i's minimum at 848x480 is ~195 mm (Intel's datasheet): the lying plug
   # (~0.3 m), the socket (0.25-0.36 m) keep depth; the plug in the hand (~0.17 m from it) goes RGB.
   depth_min_mm: 200.0
+  # THE DEPTH'S RANGE CORRECTION (apps/depth_scale_check, perception/depth_scale.py): Z / (gain + offset_per_m * Z)
+  # on every depth frame. MEASURED 2026-11-24 (data/experiments/depth_scale_check_20261124_102958): the ArUco sheet
+  # face on at 223-464 mm, 14 views, shifts 0 and 40 alike; raw depth SHORT by 1.8 mm at 240 mm .. 6.3 mm at 464
+  # (a disparity bias: the error grows ~Z^2) -- 3.9 mm rms raw, 0.21 mm left. Against the arm (the sheet in base,
+  # 0.66 mm rms) and the colour PnP (scale x1.0108 vs x1.0100). Extrapolated: ~1.4 mm short at the held plug's 180 mm,
+  # ~3 mm at the socket's 300. (The 0.971 of 2026-11-23 was one far frame against marker sizes: overstated.)
+  # VERIFIED + REFIT 2026-11-24 (depth_scale_check_20261124_105641, the sheet moved, 223-548 mm, run with the first
+  # fit 0.99541 / -0.01872 on): 1.31 mm rms left, a constant -1.2 mm -- the two runs' sheets disagree by that, the
+  # arm truth's own limit (the sheet placed through the hand-eye). THE JOINT FIT OF BOTH RUNS (29 views, raw):
+  # 0.70 mm rms, each run's mean within +-0.6 mm. Depth accuracy to expect: ~1 mm.
+  depth_correction:
+    gain: 0.99316
+    offset_per_m: -0.01711
 
 # THE D405 BEFORE IT (2026-11-10..13), for the record:
 # camera:
@@ -183,7 +196,13 @@ camera:
 #   enable_depth: true
 
 hand_eye:                        # tool0 -> D435i color optical frame, the camera on tool -X.
-  # NOT YET MEASURED (2026-11-13) -- a PRIOR to run apps/hand_eye_calibration from (python -m
+  # MEASURED 2026-11-23 (data/experiments/hand_eye_calibration_20261123_192745): 40 views of the ArUco sheet (DICT_4X4_50,
+  # ids 36-40 + 42-46, 42.8 mm by calipers), 0.78 px RMS, single-view scatter <= 2.3 mm. 2.94 mm / 1.31 deg from the
+  # prior below (was xyz [-70.33, -2.47, 25.47], rpy [-14.25, 0.05, -89.35]). Its scale holds: re-solved at 41.5 / 44.1 mm
+  # it fits 2.7 / 2.1 px and scatters 12 mm -- so the COLOUR camera ranges true, and the D435i's DEPTH reads ~2.9% short
+  # (the sheet at ~560 mm: depth/colour 0.971, 2026-11-23) -- measured properly and corrected 2026-11-24:
+  # camera.depth_correction (~1% short at 300 mm, not 2.9%).
+  # WAS NOT YET MEASURED (2026-11-13) -- a PRIOR to run apps/hand_eye_calibration from (python -m
   # cable_assembly.apps.hand_eye_calibration --cell iiwa14_bench), then replace these with what it solves.
   # THE PRIOR: the D415's MEASURED hand-eye on this same mount (below) moved to the D435i's optics about the
   # bracket's one 1/4-20 screw (robot/tool_geometry.py T_D415_CAMERA, [2.5, -2.5, 7.6] mm in the D415's optical
@@ -202,8 +221,8 @@ hand_eye:                        # tool0 -> D435i color optical frame, the camer
   # median. The CAD agreed to 4.9 mm / 1.0 deg, the difference mostly along the line of sight.
   # THE D405 ON ITS OWN MOUNT (2026-11-12..13), MEASURED: [-62.27, -8.30, 30.38] mm, rpy [14.278, -0.549, 89.626]
   # (data/experiments/hand_eye_calibration_20261112_200102; d405_iiwa_mount.step).
-  xyz_mm: [-70.33, -2.47, 25.47]
-  rpy_deg: [-14.25, 0.05, -89.35]
+  xyz_mm: [-69.00, -2.21, 22.86]
+  rpy_deg: [-14.788, 1.221, -89.597]
 
 gripper:
   # This PC's two-port FTDI adapter: the Robotiq answers on the SECOND port (ttyUSB1 on

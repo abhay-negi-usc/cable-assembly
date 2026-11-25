@@ -347,10 +347,34 @@ def main():
                    help="write into this (existing) run directory, e.g. with --resume to continue a run in place")
     p.add_argument("--wandb_id", default=None, help="the W&B run id to continue (with --resume and --log_dir)")
     p.add_argument("--run_name", default="", help="appended to the run directory's name in W&B (e.g. stage1d)")
+    # THE IIWA BENCH'S CONDITIONS (2026-11-24; EnvCfg's turn_scale / obs_torque / force_budget, the domain's hand)
+    p.add_argument("--turn_scale", type=float, default=1.0, help="the rotation actions applied x this (0: frozen)")
+    p.add_argument("--obs_torque", default="measured", choices=["measured", "synth"])
+    p.add_argument("--force_budget", type=float, default=0.0, help="[N] the bench's force budget (0: off)")
+    p.add_argument("--wrench_noise", type=float, nargs=2, default=None, help="[N, N m] (default: the env's)")
+    p.add_argument("--wrench_bias", type=float, nargs=2, default=None, help="[N, N m] (default: the env's)")
+    p.add_argument("--hand_mass", type=float, nargs=2, default=None, help="[kg] the hand's mass range (the domain)")
+    p.add_argument("--lin_stiffness", type=float, nargs=2, default=None, help="[N/m] the arm spring's range")
+    p.add_argument("--rot_stiffness", type=float, nargs=2, default=None, help="[N m/rad] the rotation spring's range")
+    p.add_argument("--lin_kd", type=float, default=None,
+                   help="[N s/m] the drive's damping at the model's lin_ke (scaled by sqrt(k/ke) per world)")
+    p.add_argument("--bench", action="store_true",
+                   help="all of the iiwa bench's conditions: --turn_scale 0.1 --obs_torque synth --force_budget 12 "
+                        "--wrench_noise 1 0.05 --wrench_bias 2 0.05 --hand_mass 2 5 --lin_stiffness 7e3 1.5e4 "
+                        "--rot_stiffness 15 30 --lin_kd 374 (each unless given)")
     p.add_argument("--init_from", default=None,
                    help="a model_*.pt to start the weights from (a new run, iteration 0): the actor as it is, the critic "
                         "widened to this env's privileged inputs (new inputs start at zero weight)")
     a = p.parse_args()
+    if a.bench:
+        # turn_scale 0.1, not 0: frozen, the socket's tilt error (+-7 deg) and the in-hand pivot (+-3 deg) cannot be
+        # corrected -- P1 seated 0% at iteration 0 (2026-11-24 17:16). 0.1: at most 0.15 deg a step (3 deg/s).
+        for k_, v_, unset in (("turn_scale", 0.1, 1.0), ("obs_torque", "synth", "measured"), ("force_budget", 12.0, 0.0),
+                              ("wrench_noise", [1.0, 0.05], None), ("wrench_bias", [2.0, 0.05], None),
+                              ("hand_mass", [2.0, 5.0], None), ("lin_stiffness", [7.0e3, 1.5e4], None),
+                              ("rot_stiffness", [15.0, 30.0], None), ("lin_kd", 374.0, None)):
+            if getattr(a, k_) == unset:
+                setattr(a, k_, v_)
 
     torch.manual_seed(a.seed)
     extra = {}
@@ -365,6 +389,19 @@ def main():
     for k in ("max_force", "history"):
         if getattr(a, k) is not None:
             extra[k] = getattr(a, k)
+    if a.env == "usb":
+        from cable_assembly_sim.newton_usb.env import ModelCfg
+        dom = {k: tuple(getattr(a, k)) for k in ("hand_mass", "lin_stiffness", "rot_stiffness") if getattr(a, k)}
+        if dom:
+            extra["domain"] = DomainCfg(**dom)
+        if a.lin_kd is not None:
+            extra["model"] = ModelCfg(lin_kd=a.lin_kd)
+        for k in ("wrench_noise", "wrench_bias"):
+            if getattr(a, k) is not None:
+                extra[k] = tuple(getattr(a, k))
+        extra.update(turn_scale=a.turn_scale, obs_torque=a.obs_torque, force_budget=a.force_budget)
+    elif a.bench or a.turn_scale != 1.0 or a.obs_torque != "measured" or a.force_budget:
+        raise SystemExit("the bench's conditions are for --env usb (the plug held by its overmold)")
     cfg = cfg_cls(**extra, num_envs=a.num_envs, episode_s=a.episode_s, base_push=a.base_push,
                  curriculum=a.curriculum, curriculum_start=a.curriculum_start, curriculum_step=a.curriculum_step,
                  curriculum_max=a.curriculum_max, promote_at=a.promote_at, promote_window=a.promote_window,

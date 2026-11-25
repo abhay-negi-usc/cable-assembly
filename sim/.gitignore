@@ -21,3 +21,6 @@ src/cable_assembly_sim/assets/data/usb/
 src/cable_assembly_sim/assets/data/robotiq_2f85_v3/
 # Trained policy checkpoints (rsl_rl model_*.pt), copied in by hand: large, not versioned (docs/RL_test_campaign.md).
 checkpoints/
+
+# Dear ImGui window layout, rewritten by the live viewer on every run.
+imgui.ini

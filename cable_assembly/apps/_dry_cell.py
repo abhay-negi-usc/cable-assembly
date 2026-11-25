@@ -97,7 +97,7 @@ def socket_pose(cfg, socket, targets, tname, T_junction_conn):
     name = tname if tname in targets else next(iter(targets), None)
     if name is None:
         return None, 'no dry_cell.socket, no measurement of it and no recorded mate in the frames file'
-    T = targets[name] @ inverse(T_junction_conn) @ inverse(P6.seated_junction_in_socket(socket))
+    T = P6.socket_from_target(targets[name], T_junction_conn, socket, cfg.get_path('pose6d.target_offset_mm'))
     return T, f'the recorded mate {name!r}'
 
 

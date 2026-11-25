@@ -41,7 +41,10 @@ def test_the_cut_is_enforced_whatever_the_config_says():
     assert usb_assembly.configure(cfg)
     assert cfg.get_path('pose6d.plug') == P6.USB
     assert cfg.get_path('assembly.tug_verify.enabled') is False and cfg.get_path('assembly.collar_clocking.enabled') is False
-    assert not usb_assembly.configure(C.load('usb_assembly', ['cell=iiwa14_bench', 'assembly.insertion_mode=rl']))
+    # rl with a cable grasp not the sim's: refused (the body grasp, the default since 2026-11-23, is the plug-held policies')
+    assert not usb_assembly.configure(C.load('usb_assembly', ['cell=iiwa14_bench', 'assembly.insertion_mode=rl',
+                                                              'pickup.cable_grasp.enabled=true']))
+    assert usb_assembly.configure(C.load('usb_assembly', ['cell=iiwa14_bench', 'assembly.insertion_mode=rl']))
     assert not usb_assembly.configure(C.load('usb_assembly', ['cell=iiwa14_bench', 'campaign.trials=3',
                                                               'campaign.reset=auto']))
 
@@ -178,13 +181,13 @@ def test_the_cable_grasp_is_three_numbers_written_into_the_one_grasp_transform()
     load, so the pick, the belief and the hand load's drawing follow; off, the overmold's grasp; the BNC's untouched."""
     from cable_assembly.skills.pick import fingertip_in_connector, held_belief
     from cable_assembly.transforms import from_cfg, inverse
-    cfg = C.load('usb_assembly', ['cell=iiwa14_bench'])
+    cfg = C.load('usb_assembly', ['cell=iiwa14_bench', 'pickup.cable_grasp.enabled=true'])
     cg = cfg.get_path('pickup.cable_grasp')
     assert cg['enabled'] is True
     d, a, z = cg['distance_mm'], cg['angle_deg'], cg['z_mm']
     assert cfg.get_path('pickup.fingertip_in_connector.xyz_mm') == [-d, 0.0, z]
     assert cfg.get_path('pickup.fingertip_in_connector.rpy_deg') == [0.0, a - 90.0, 0.0]
-    assert cfg.get_path('pickup.fingertip_in_connector_on_connector.xyz_mm') == [20.0, 0.0, 0.0]    # kept beside it
+    assert cfg.get_path('pickup.fingertip_in_connector_on_connector.xyz_mm') == [20.0, 0.0, -2.0]   # kept beside it
     G = fingertip_in_connector(cfg)                               # the fingertip in the plug's junction frame
     np.testing.assert_allclose(G[:3, 3], [-d / 1000.0, 0.0, z / 1000.0], atol=1e-12)       # behind it, on the cable
     tool_z = -G[:3, 2]                                            # the gripper's approach (the fingertip's z is back up it)
@@ -195,19 +198,20 @@ def test_the_cable_grasp_is_three_numbers_written_into_the_one_grasp_transform()
                        from_cfg(cfg.section('junction_in_fingertip')), G)
     assert np.linalg.norm(T_fc[:3, 3]) == pytest.approx(np.hypot((48.0 + d) / 1000.0, z / 1000.0), abs=1e-9)
     # tunable: --set, and each number does what its name says
-    c2 = C.load('usb_assembly', ['cell=iiwa14_bench', 'pickup.cable_grasp.angle_deg=90',
+    c2 = C.load('usb_assembly', ['cell=iiwa14_bench', 'pickup.cable_grasp.enabled=true', 'pickup.cable_grasp.angle_deg=90',
                                  'pickup.cable_grasp.distance_mm=30', 'pickup.cable_grasp.z_mm=1.5'])
     np.testing.assert_allclose(fingertip_in_connector(c2), [[1, 0, 0, -0.030], [0, 1, 0, 0], [0, 0, 1, 0.0015],
                                                             [0, 0, 0, 1]], atol=1e-12)     # straight down on it
-    off = C.load('usb_assembly', ['cell=iiwa14_bench', 'pickup.cable_grasp.enabled=false'])
-    assert off.get_path('pickup.fingertip_in_connector.xyz_mm') == [20.0, 0.0, 0.0]
-    assert off.get_path('pickup.fingertip_in_connector.rpy_deg') == [0.0, -70.0, 0.0]
+    off = C.load('usb_assembly', ['cell=iiwa14_bench'])        # the default since 2026-11-23: held by the body
+    assert off.get_path('pickup.cable_grasp.enabled') is False
+    assert off.get_path('pickup.fingertip_in_connector.xyz_mm') == [20.0, 0.0, -2.0]
+    assert off.get_path('pickup.fingertip_in_connector.rpy_deg') == [0.0, -45.0, 0.0]
     bnc = C.load('bnc_assembly', ['cell=iiwa14_bench'])
     assert bnc.get_path('pickup.cable_grasp') is None
     assert bnc.get_path('pickup.fingertip_in_connector.rpy_deg') == [0.0, -70.0, 0.0]
     for bad in ('pickup.cable_grasp.distance_mm=-5', 'pickup.cable_grasp.angle_deg=0', 'pickup.cable_grasp.angle_deg=120'):
         with pytest.raises(ValueError):
-            C.load('usb_assembly', ['cell=iiwa14_bench', bad])
+            C.load('usb_assembly', ['cell=iiwa14_bench', 'pickup.cable_grasp.enabled=true', bad])
 
 
 def test_held_by_its_cable_the_plug_is_tracked_free_and_from_further_back():
@@ -215,12 +219,14 @@ def test_held_by_its_cable_the_plug_is_tracked_free_and_from_further_back():
     takes the plug as held; and the jaws, holding the cable, pin none of the plug's pose -- no jaw constraint, no
     jaw fit (2026-11-13: the jaw fit 7.5 mm from the depth's on the cable-held views, the free fit 2.2)."""
     from cable_assembly.skills.pose6d_pick import ConnectorTracker
-    cfg = C.load('usb_assembly', ['cell=iiwa14_bench'])
+    cfg = C.load('usb_assembly', ['cell=iiwa14_bench', 'pickup.cable_grasp.enabled=true'])
     tr = ConnectorTracker(cfg, robot=None, camera=None)
+    assert tr.fpose['seed'] == 'depth_axis'                      # the plug hangs whole in view: the depth measure seeds it
     assert tr.attach_back_m == pytest.approx(cfg.get_path('pickup.cable_grasp.distance_mm') / 1000.0)
     assert tr.jaw_constraint is False and tr.jaw_fit is None
     off = ConnectorTracker(C.load('usb_assembly', ['cell=iiwa14_bench', 'pickup.cable_grasp.enabled=false']), None, None)
     assert off.attach_back_m == 0.0 and off.jaw_constraint is True and off.jaw_fit is not None
+    assert off.fpose['seed'] == 'belief' and off.fpose['radius_mm'] == off.fpose['seed_radius_mm']   # held by the body
 
 
 def test_repositioning_grabs_the_cable_too_and_no_count_is_checked():
@@ -262,3 +268,33 @@ def test_repositioning_grabs_the_cable_too_and_no_count_is_checked():
     bnc = C.load('bnc_assembly', ['cell=iiwa14_bench'])
     assert GraspCheck(bnc).enabled and GraspCheck(bnc).lift_check_enabled and GraspRecovery(bnc).check_counts
     assert bnc.get_path('assembly.reorient_recovery.cable_grasp') is None
+
+
+def test_inserted_only_when_the_plug_went_in_since_the_contact():
+    """2026-11-24: in the socket the plug went 9-11 mm in after the contact; on the face 3-4 mm."""
+    from cable_assembly.apps.bnc_assembly import _travel_in_mm
+    row = lambda stage, x: [0.0, stage, 0.0, 0.0, x] + [0.0] * 10
+    seated = [row('contact', -9.0), row('contact', -6.8), row('engage', -2.0), row('push_home', 3.97), row('settle', 2.6)]
+    face = [row('contact', -6.3), row('engage', -4.0), row('push_home', -3.19), row('settle', -4.43)]
+    assert _travel_in_mm(seated) == pytest.approx(10.77) and _travel_in_mm(face) == pytest.approx(3.11)
+    assert _travel_in_mm([row('engage', 1.0)]) is None and _travel_in_mm([row('contact', 1.0)]) is None
+    cfg = C.load('usb_assembly', ['cell=iiwa14_bench'])
+    assert cfg.get_path('assembly.engage.min_travel_in_mm') == 7.0
+    assert cfg.get_path('assembly.rl_usb.min_depth_mm') == -2.5 and cfg.get_path('assembly.rl_usb.min_depth_taught_mm') == -1.5
+
+
+def test_the_6d_target_offset_moves_the_target_into_the_socket_and_back():
+    """pose6d.target_offset_mm (2026-11-24: the USB's 6D target ~4.3 mm short of the seat): the target moves along its
+    own x, into the socket; a recorded mate maps back to the socket the 6D target is built from."""
+    from cable_assembly.transforms import translation_matrix, xyzrpy_to_matrix
+    cfg = C.load('usb_assembly', ['cell=iiwa14_bench'])
+    off = cfg.get_path('pose6d.target_offset_mm')
+    assert off == [4.3, 0.0, 0.0]
+    assert C.load('bnc_assembly', ['cell=iiwa14_bench']).get_path('pose6d.target_offset_mm') is None
+    S = xyzrpy_to_matrix([0.805, 0.228, 0.268], np.radians([90.0, 0.0, -90.0]))
+    T_jc = xyzrpy_to_matrix([0.0480, 0.0, 0.0], [0.0, 0.0, 0.0])
+    T0 = P6.target_from_socket(S, T_jc, socket=P6.USB_SOCKET)
+    T = T0 @ translation_matrix(np.asarray(off) / 1000.0)
+    assert np.allclose(T[:3, 3] - T0[:3, 3], 0.0043 * T0[:3, 0], atol=1e-9)        # deeper, along the insertion axis
+    assert np.allclose(P6.socket_from_target(T, T_jc, P6.USB_SOCKET, off), S, atol=1e-9)
+    assert np.allclose(P6.socket_from_target(T0, T_jc, P6.USB_SOCKET), S, atol=1e-9)

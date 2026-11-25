@@ -110,6 +110,13 @@ class RealSenseCamera:
         # left it shifted.
         self.base_disparity_shift = int(c.get('disparity_shift', 0) or 0)
         self.disparity_shift = None                     # as last set (set_disparity_shift); None: not known
+        # THE DEPTH'S RANGE CORRECTION (camera.depth_correction: gain, offset_per_m; measured by
+        # apps/depth_scale_check, perception/depth_scale.py): every depth frame becomes Z / (gain + offset_per_m * Z).
+        # The D435i's read ~2.9% short (2026-11-23). None: depth as the camera reports it (the check itself sets
+        # None, to measure the raw depth).
+        dc = c.get('depth_correction') or {}
+        self.depth_correction = ((float(dc.get('gain', 1.0)), float(dc.get('offset_per_m', 0.0)))
+                                 if dc and dc.get('enabled', True) else None)
 
         self._align = None
         if self.dry_run:
@@ -156,6 +163,8 @@ class RealSenseCamera:
             self._align = rs.align(rs.stream.color)
             self.depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
             log.info('Depth on: %dx%d, aligned to color (%.4g m a unit).', *self.depth_size, self.depth_scale)
+            if self.depth_correction:
+                log.info('Depth corrected: Z / (%.5f + %.5f/m * Z) (camera.depth_correction).', *self.depth_correction)
 
         try:
             for _ in range(5):              # auto-exposure settle
@@ -524,6 +533,9 @@ class RealSenseCamera:
                 # aligned to the colour image AS THE SENSOR SAW IT, so undistorted the same way
                 depth = self._undistort(np.asanyarray(d.get_data()).astype(np.float32) * np.float32(self.depth_scale),
                                         nearest=True)
+                if getattr(self, 'depth_correction', None):
+                    from .depth_scale import correct
+                    depth = correct(depth, *self.depth_correction)
         return Frame(color, self.K, self.D, stamp, T_base_cam, depth)
 
     def _set_intrinsics(self, intr):
