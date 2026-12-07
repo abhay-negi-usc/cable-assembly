@@ -1,7 +1,8 @@
 .venv/
 .venv-usb
 .ruff_cache/
-logs/
+# no trailing slash: logs is a symlink to the external drive (2026-12-06), which "logs/" does not match
+logs
 outputs/
 videos/
 wandb/
