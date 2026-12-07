@@ -19,6 +19,9 @@ of yours (yours, after, win):
                      A4 B4 C2 D1 D2   the cable, as the sim: 45 mm behind the junction, 20 deg, on the cable axis
                      P1 P2            the overmold (pickup.cable_grasp off: the overmold grasp, also 20 deg), and
                                       the guard at 25 N (their cap is 15 N)
+                     P1b              P1 fine-tuned on the bench's conditions: the overmold grasp and 25 N guard as
+                                      P1, plus what it was trained under -- synth torque, a 20 N force budget, no
+                                      turn cap (its turns are x0.1, from the policy file), a 3 kg admittance
   --in-hand M      assembly.rl_usb.in_hand: frozen (the estimate before the insertion, held) or tracked (the online
                    in-hand 6D, the last in_hand_window_s) -- the cable policies only
   --target T       pose6d (the 6D socket estimate, as usb_assembly) or taught (the frames file's usb_connector:
@@ -51,7 +54,13 @@ from . import bnc_assembly, usb_assembly
 from ._runner import run_app
 
 CABLE = ('A4', 'B4', 'C2', 'D1', 'D2')
-PLUG = ('P1', 'P2')
+PLUG = ('P1', 'P2', 'P1b')
+# P1b: P1 fine-tuned on the bench's conditions (newton_usb_train.py --bench --force_budget 20 --force_soft 13,
+# 2026-11-26): what the robot side must match -- turns x0.1 (from the spec), the torque inputs synthesised, the force
+# budget it was trained under, no per-step turn cap (the 0.1 scale already holds a step to 0.15 deg), and an admittance
+# mass inside the trained 2-5 kg.
+P1B = ('assembly.rl_usb.wrench_torque=synth', 'assembly.rl_usb.force_limit_n=20',
+       'assembly.rl_usb.max_turn_deg_step=null', 'assembly.rl_usb.admittance.mass=[3, 3, 3, 0.01, 0.01, 0.01]')
 SIM_GRASP = tuple(f'pickup.cable_grasp.{k}={v:g}' for k, v in usb_assembly.SIM_CABLE_GRASP.items())
 
 
@@ -85,6 +94,8 @@ def with_defaults(argv):
         sets += ['assembly.rl_usb.policy=policies/usb_D2.npz', 'assembly.rl_usb.zero_action=true']
     else:
         sets.append(f'assembly.rl_usb.policy=policies/usb_{a.variant}.npz')
+    if a.variant == 'P1b':
+        sets += list(P1B)
     if a.wrench_torque:
         sets.append(f'assembly.rl_usb.wrench_torque={a.wrench_torque}')
     if a.variant in CABLE or a.variant == 'V0':

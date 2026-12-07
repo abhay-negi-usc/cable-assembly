@@ -327,6 +327,9 @@ def main():
     p.add_argument("--min_std", type=float, default=1e-3, help="floor on the action std (stage 1d collapsed to 0.03)")
     p.add_argument("--w_align", type=float, default=EnvCfg.w_align)
     p.add_argument("--max_force", type=float, default=None, help="force cap [N] (default: the env's; usb 15, usb_cable 5)")
+    p.add_argument("--force_soft", type=float, default=None,
+                   help="[N] where the force penalty starts (default: the env's, 6). Under --bench's force budget a "
+                        "6 N start taught P1b to stop short of detents >= 9 N (2026-11-26): put it above the detent")
     p.add_argument("--curriculum_mix", type=float, default=EnvCfg.curriculum_mix)
     p.add_argument("--promote_stall", type=int, default=EnvCfg.promote_stall)
     p.add_argument("--promote_floor", type=float, default=EnvCfg.promote_floor)
@@ -386,7 +389,7 @@ def main():
         if a.curriculum_on != "pose" or a.obs != "wrench":
             raise SystemExit("--curriculum_on stiffness and --obs poses need --env usb_cable")
         cfg_cls, env_cls = EnvCfg, UsbNewtonEnv
-    for k in ("max_force", "history"):
+    for k in ("max_force", "force_soft", "history"):
         if getattr(a, k) is not None:
             extra[k] = getattr(a, k)
     if a.env == "usb":
