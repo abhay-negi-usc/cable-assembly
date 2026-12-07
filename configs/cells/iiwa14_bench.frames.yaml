@@ -83,8 +83,11 @@ targets:
   # TAUGHT 2026-11-20 18:29 (usb_assembly_rl --teach): the plug hand-guided home, the flange measured, times the in-hand belief.
   # It was [5.3, -9.54, 0.6] mm / [-0.09, 0.24, -0.18] deg (rpy) from the run's socket (pose6d), in that socket's axes.
   # (was xyz_mm [814.27, 223.92, 270.74], rpy_deg [0.08, -0.95, -1.80])
+  # TAUGHT 2026-12-01 18:29 (usb_assembly_rl --teach): the plug hand-guided home, the flange measured, times the in-hand belief.
+  # It was [-1.08, 0.41, 1.56] mm / [-0.01, 0.11, -0.03] deg (rpy) from the run's socket (pose6d), in that socket's axes.
+  # (was xyz_mm [815.31, 226.33, 272.05], rpy_deg [-0.19, -1.91, -6.44])
   usb_connector:
-    xyz_mm:  [815.314, 226.328, 272.045]
-    rpy_deg: [-0.1895, -1.9079, -6.4398]
+    xyz_mm:  [814.065, 229.451, 269.161]
+    rpy_deg: [0.1505, 0.7197, -4.5710]
 
 marker_rigs: {}

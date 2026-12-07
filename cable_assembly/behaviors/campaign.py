@@ -74,6 +74,16 @@ CELL_WORDS = {
 }
 
 
+
+MAX_BAD_ANSWERS = 5          # intervene(): wrong answers in a row, stdin not a terminal -> quit
+
+
+def _isatty(stream):
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
 class StepFailed(Exception):
     """Raised anywhere inside a step to fail it: `why`, `kind` (recover | intervene | abort) and what the
     cell is now (connector=, assembly=, gripped=, arm=). A `finally` on the way out still runs."""
@@ -528,6 +538,7 @@ class Campaign:
                   'q': 'quit the run'}
         opts = [k for k in allow if k in labels] + [k for k in self.actions if k not in labels]
         choice = None
+        bad = 0                                  # answers in a row that were none of the choices
         while choice is None:
             bar = '=' * 92
             lines = ['', bar, f'  INTERVENTION NEEDED -- trial {t.k if t else "-"}/{self.n_trials}'
@@ -552,6 +563,16 @@ class Campaign:
                 choice = 'quit'
                 break
             k = ans.strip().lower()[:1]
+            valid = k in opts or k in self.actions
+            bad = 0 if valid else bad + 1
+            # NOT A PERSON ANSWERING (2026-12-01: a dry run in the background, its stdin fed lines that were none of the
+            # choices -- e.g. `yes |` for the [yes/N] gates -- re-asked without end and wrote a 21 GB log that filled
+            # the disk): stdin not a terminal and MAX_BAD_ANSWERS wrong in a row -> quit, as with no terminal at all.
+            if bad >= MAX_BAD_ANSWERS and not _isatty(sys.stdin):
+                log.error('INTERVENTION: %d answers in a row that were none of %s, and stdin is not a terminal (%r) -- '
+                          'no one is answering; stopping the run.', bad, ', '.join(opts), ans[:40])
+                choice = 'quit'
+                break
             if k in ('r', 'n') and k in opts and self.link_down():
                 print(f'  refused: {self.link_down()} -- {self.link_hint} first, or q to quit.', flush=True)
             elif k in ('r', 'n', 'q') and k in opts:

@@ -437,7 +437,15 @@ assembly:
     # RAISED 50 mm IN BASE z (the user, 2026-11-13), same orientation and arm angle, from
     # [32.6, 48.3, 5.2, -114.8, 40.6, -67.3, -13.3] (tool0 z 232 -> 282 mm). A4 -116.3: 3.7 deg inside the limit.
     # IK only, not yet driven.
-    view_joints_deg: [32.0, 41.2, 6.0, -116.3, 42.8, -63.2, -17.6]
+    # 2026-12-02 (the user: "make the home pose the new socket view pose"): the socket now faces UP on the
+    # breadboard (~[680, 182, 45] mm); from home it is found in the first view (score 2.25-2.27, iou 0.87-0.89,
+    # 01:02-01:21 runs). Was [32.0, 41.2, 6.0, -116.3, 42.8, -63.2, -17.6] (the panel socket).
+    # 2026-12-02 ~02:00 (the user: "move socket view pose 10cm in -X direction"): the home pose's tool0 [546.6, 151.9,
+    # 357.2] mm moved to [446.6, 151.9, 357.2], same orientation (kinematics.iiwa14 FK/IK, the nearest solution: max
+    # joint change 16.4 deg, 7.6 deg from a limit, A4). Frames a socket ~50-100 mm closer to the base than [680, 182, 45]
+    # (projected px y 44-268 of 1080, ~307 mm away); the socket at [680, 182, 45] falls OUT of this view.
+    # Was the home pose [-27, 50, 66, -96, 120, -57, -123].
+    view_joints_deg: [-27.4, 33.9, 60.0, -112.4, 131.1, -44.2, -121.0]
     # From the socket views straight on to the pick pose -- not home first (the user, 2026-11-03).
     # That move is checked against the base plane and the remembered world (robot/world.py), and
     # planned round what is in the way.

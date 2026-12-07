@@ -420,3 +420,24 @@ def test_a_failure_with_the_link_down_is_the_links_and_no_recovery_is_tried(tmp_
     assert f['kind'] == 'intervene' and f['why'].startswith('the arm lost its link (' + IDLE + ')'), f
     assert not [r for r in cell.ran if r[2] in ('back out and place', 'go home')], 'no recovery moved anything'
     assert 'CARTESIAN_IMPEDANCE_CONTROL' in capsys.readouterr().out, 'the hint for this run'
+
+
+def test_an_intervention_no_one_answers_stops_instead_of_asking_forever(tmp_path, monkeypatch, capsys):
+    """2026-12-01: a background dry run, stdin fed lines that were none of the choices (`yes |`), re-asked without end
+    and wrote a 21 GB log. Not a terminal: MAX_BAD_ANSWERS wrong in a row -> quit."""
+    n = [0]
+
+    def fake(*_a, **_k):
+        n[0] += 1
+        if n[0] > 100:
+            raise AssertionError('still asking')
+        return 'y'
+    monkeypatch.setattr(builtins, 'input', fake)
+    monkeypatch.setattr(C, '_isatty', lambda s: False)
+    b = Board(str(tmp_path), mode='supervised', tags=['DRY RUN'])
+    camp = C.Campaign(str(tmp_path), 1, b, safe_stop=lambda: None)
+    assert camp.intervene('the engage missed', 'Insert') == 'quit' and n[0] == C.MAX_BAD_ANSWERS
+    # at a terminal, a person mistyping is asked again
+    answers(monkeypatch, 'y', 'x', 'y', 'z', 'w', 'v', 'n')
+    monkeypatch.setattr(C, '_isatty', lambda s: True)
+    assert camp.intervene('the engage missed', 'Insert') == 'next'

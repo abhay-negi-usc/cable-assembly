@@ -231,6 +231,20 @@ pose6d:
 # ~24 mm of the plug shows past the pads (12 of overmold + the 12 mm shell): what the in-hand estimate needs -- a hand
 # load pushed in to the shell (2026-11-23 17:57) left too little in view (FoundationPose spread 2.5 mm / 18 deg, 2 of 6
 # refused; with ~25 mm showing, 17:03: 0.5 mm).
+# 2026-12-02 (the user: "use the new angle ... the 45deg angle for this socket configuration is not kinematically
+# feasible"): the plug held by the overmold's sides as before, its axis PARALLEL to the pads (coaxial with the fingers,
+# pitch -90) for the socket now mounted facing UP on the breadboard (~[680, 182, 45] mm in base). Offline IK at the
+# measured socket (kinematics.iiwa14.ik_all over the arm angle, joint limits): pitch -45 / -60 -> no solution at the
+# mate or the 50 mm stand-off (as the 01:08 and 01:21 runs' "no IK solution"); -75 -> 314 / 244 solutions, margin 32 deg;
+# -90 -> 398 / 394, margin 57 deg. z 0: the pad tips centred on the axis for a coaxial grip.
+# Was: xyz_mm [20.0, 0.0, -2.0], rpy_deg [0.0, -45.0, 0.0].
+# x -3 (not 20): turned coaxial, x runs along tool z (the datum at tool0 z 182 - x); the 20 of the 45-deg grasp put the
+# expected plug ~23 mm too deep in the pads. Measured on three hand loads at 01:40-01:42 (in-hand 6D, 3 of 4 agreeing,
+# 2.2 deg): 21 / 22 / 25 mm further out than x 20 -> x = 20 - 23. The load: the whole shell + ~2 cm of the black body
+# past the pad tips, the pads on the body's rear.
+# 2026-12-02 01:50: REVERTED to the 45 deg grasp (the user). The coaxial grasp's in-hand estimate failed on the bench
+# (01:44-01:48: axis 15-31 deg off the belief, depth fit <= 0.42; 1 of 43 estimates accepted -- the wrist camera sees the
+# plug nearly end-on); the socket is to be moved ~100 mm closer to the base and ~100 mm higher instead.
 pickup:
   fingertip_in_connector:
     xyz_mm:  [20.0, 0.0, -2.0]
