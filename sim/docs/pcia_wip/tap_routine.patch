@@ -1,0 +1,894 @@
+diff --git a/sim/scripts/pcia_tap_bitcheck.py b/sim/scripts/pcia_tap_bitcheck.py
+new file mode 100644
+index 0000000..505ad7c
+--- /dev/null
++++ b/sim/scripts/pcia_tap_bitcheck.py
+@@ -0,0 +1,115 @@
++"""Bit-for-bit check of the env's search code against a saved copy of the old one (tap-routine workstream).
++
++At every step it snapshots the search / tap state, runs the OLD `_search` (with the old `_tap`, `_peck`, `_tap_solve`)
++from a saved copy of newton_usb_cable/env.py, restores the snapshot, runs the NEW one, and compares the actions and
++the state they leave. Comparing per step on the same state avoids depending on the simulation being deterministic.
++The new code must match when (a) tap_localize=False with the defaults (D1/D2's training), and (b) tap_localize=True
++with env.LEGACY_TAPS (the old tap routine). (c), the new tap routine, is expected to differ (it reports how often).
++
++    scripts/gpu_slot.sh ./run_usb.sh python scripts/pcia_tap_bitcheck.py --legacy logs/pcia/tap_routine/env_legacy_HEAD.py
++"""
++
++import argparse
++import dataclasses
++import importlib.util
++import json
++import sys
++import types
++
++from cable_assembly_sim.newton_usb_cable.env import CableEnvCfg, UsbCableEnv  # first: configures newton
++
++import torch
++
++from cable_assembly_sim.newton_usb.env import UsbNewtonEnv
++
++STATE = ("s_phase", "s_cnt", "s_contact", "s_k", "s_h0", "s_touched", "s_off", "t_phase", "t_j", "t_cnt", "t_h0",
++         "t_zprev", "t_ref", "t_lo", "t_hi", "t_pts", "t_on", "R_obs", "p_obs", "R_tgt", "p_tgt", "tap_shift")
++NEW_ONLY = ("s_hand", "t_solved")
++
++
++def load_legacy(path):
++    spec = importlib.util.spec_from_file_location("cable_assembly_sim.newton_usb_cable.env_legacy", path)
++    mod = importlib.util.module_from_spec(spec)
++    sys.modules[spec.name] = mod  # (dataclasses look their module up)
++    spec.loader.exec_module(mod)
++    return mod.UsbCableEnv
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--legacy", required=True)
++    ap.add_argument("--num_envs", type=int, default=64)
++    ap.add_argument("--steps", type=int, default=700)
++    ap.add_argument("--seed", type=int, default=3)
++    a = ap.parse_args()
++    torch.zeros(1, device="cuda:0")
++    Old = load_legacy(a.legacy)
++    results = {}
++    from cable_assembly_sim.newton_usb_cable.env import LEGACY_TAPS
++    for name, kw in (("tap_off_counted", dict(tap_localize=False)),
++                     ("tap_on_legacy", dict(tap_localize=True, **LEGACY_TAPS)),
++                     ("tap_on_fixed", dict(tap_localize=True))):
++        torch.manual_seed(a.seed)
++        cfg = dataclasses.replace(CableEnvCfg(num_envs=a.num_envs, episode_s=a.steps / 20.0, slip=True), **kw)
++        env = UsbCableEnv(cfg)
++        stats = dict(steps=0, action_mismatch_steps=0, state_mismatch=set(), first_mismatch=None, handoffs=0)
++
++        def snap():
++            return {k: getattr(env, k).clone() for k in STATE + NEW_ONLY if hasattr(env, k)}
++
++        def restore(s):
++            for k, v in s.items():
++                setattr(env, k, v.clone())
++
++        def checked_apply(act):
++            if not hasattr(env, "s_phase"):
++                env._search_init()
++            if cfg.tap_localize and not hasattr(env, "t_phase"):
++                env._tap_init()
++            s0 = snap()
++            for f in ("_search", "_tap", "_peck", "_tap_solve"):  # the old methods, bound to this env
++                setattr(env, f, types.MethodType(getattr(Old, f), env))
++            a_old = env._search(act.clone())
++            for f in ("_search", "_tap", "_peck", "_tap_solve"):
++                delattr(env, f)
++            s_old = snap()
++            restore(s0)
++            a_new = env._search(act.clone())
++            s_new = snap()
++            stats["steps"] += 1
++            stats["handoffs"] += int(env.s_hand.sum()) if hasattr(env, "s_hand") else 0
++            if not torch.equal(a_old, a_new):
++                stats["action_mismatch_steps"] += 1
++                if stats["first_mismatch"] is None:
++                    stats["first_mismatch"] = stats["steps"]
++            for k in STATE:
++                if k in s_old and not torch.equal(s_old[k], s_new[k]):
++                    stats["state_mismatch"].add(k)
++            UsbNewtonEnv._apply_action(env, a_new)
++
++        env._apply_action = checked_apply
++        ids = torch.arange(env.num_envs, device=env.device)
++        gen = torch.Generator(device=env.device).manual_seed(a.seed)
++        with torch.inference_mode():
++            env._reset(ids)
++            env._read()
++            env._obs = env._observe(reset_ids=ids)
++            for t in range(a.steps):
++                # Zero actions half the time, a random residual the other (exercises the policy's lateral term).
++                act = torch.zeros(env.num_envs, 6, device=env.device)
++                if (t // 50) % 2:
++                    act = (torch.rand(env.num_envs, 6, device=env.device, generator=gen) * 2 - 1) * 0.5
++                env.step(act)
++        stats["state_mismatch"] = sorted(stats["state_mismatch"])
++        stats["seated_end"] = round(float(env.plug_state()[3].float().mean()), 3)
++        results[name] = stats
++        print(name, json.dumps(stats), flush=True)
++        del env
++        torch.cuda.empty_cache()
++    ok = all(results[k]["action_mismatch_steps"] == 0 and not results[k]["state_mismatch"]
++             for k in ("tap_off_counted", "tap_on_legacy"))
++    print("BITCHECK", "PASS" if ok else "FAIL", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/sim/scripts/pcia_tap_sinks.py b/sim/scripts/pcia_tap_sinks.py
+new file mode 100644
+index 0000000..692ab42
+--- /dev/null
++++ b/sim/scripts/pcia_tap_sinks.py
+@@ -0,0 +1,66 @@
++"""Offline (CPU): the taps' "sink" exits in a full per-step log of pcia_tap_voids.py (--full_log). For each world's first
++sink exit (t_phase -> 4 with the peck search marked done, s_phase 3), the state at the tap's touch (the dwell's first
++step) and at the exit: where the plug really was (true socket frame), the true contact force on the plug and on the
++cable, the push, the camera-measured drop. Tells real sinks (into the opening) from false ones.
++
++    ./run_usb.sh python scripts/pcia_tap_sinks.py logs/pcia/tap_routine/voids/peck_tap_fixed_40s_full_s7_full.npz
++"""
++
++import sys
++
++import numpy as np
++
++from cable_assembly_sim.newton_usb.model import FACE_Z, PANEL_R
++
++OUT = ["seated", "slip", "void", "timeout"]
++
++
++def main(path):
++    d = np.load(path)
++    cols = list(d["cols"])
++    C = {k: i for i, k in enumerate(cols)}
++    F = d["full"].astype(np.float32)
++    o = d["outcome"]
++    n, T, _ = F.shape
++    rows = []
++    for w in range(n):
++        tp, sp = F[w, :, C["t_phase"]], F[w, :, C["s_phase"]]
++        ex = np.nonzero((tp[1:] >= 4) & (tp[:-1] < 4) & (sp[1:] == 3))[0]
++        if not len(ex):
++            continue
++        ts = ex[0] + 1
++        dw = np.nonzero(tp[:ts] != 2)[0]  # the dwell's start: after the last non-dwell step before the exit
++        tt = dw[-1] + 1 if len(dw) else 0
++        a, b = F[w, tt], F[w, ts]
++        tip_r, z = b[C["tip_r"]], b[C["tip_z"]]
++        lo, hi = b[C["corner_rmin"]], b[C["corner_rmax"]]
++        where = ("opening" if tip_r < 2.5 and z < FACE_Z * 1e3 + 0.5 else "plate" if hi < PANEL_R[0] * 1e3
++                 else "panel" if lo > PANEL_R[0] * 1e3 else "edge")
++        rows.append(dict(w=w, t_touch=tt, t_sink=ts, where=where, out=OUT[[1, 2, 3, 0].index(o[w])] if o[w] in (0, 1, 2, 3) else o[w],
++                         touch_tip_r=a[C["tip_r"]], touch_cmin_r=a[C["corner_rmin"]], touch_cmax_r=a[C["corner_rmax"]],
++                         touch_true_zmin=a[C["corner_zmin"]], touch_tilt=a[C["tilt_deg"]], touch_contact_f=a[C["contact_f"]],
++                         touch_cable_f=a[C["cable_f"]], touch_push=a[C["push"]],
++                         sink_true_zmin=b[C["corner_zmin"]], sink_tip_r=tip_r, sink_tilt=b[C["tilt_deg"]],
++                         meas_drop=b[C["t_hm0"]] - b[C["meas_zmin"]], true_drop=a[C["corner_zmin"]] - b[C["corner_zmin"]],
++                         dwell=ts - tt))
++    if not rows:
++        print("no sinks")
++        return
++    keys = ["w", "where", "out", "dwell", "touch_tip_r", "touch_cmin_r", "touch_cmax_r", "touch_true_zmin", "touch_tilt",
++            "touch_contact_f", "touch_cable_f", "touch_push", "sink_true_zmin", "sink_tip_r", "sink_tilt", "meas_drop",
++            "true_drop"]
++    print(" ".join(f"{k[:12]:>12}" for k in keys))
++    for r in sorted(rows, key=lambda r: (r["where"], r["w"])):
++        print(" ".join(f"{r[k]:>12.2f}" if isinstance(r[k], (float, np.floating)) else f"{str(r[k]):>12}" for k in keys))
++    for wh in ("opening", "panel", "edge", "plate"):
++        g = [r for r in rows if r["where"] == wh]
++        if g:
++            print(f"{wh}: n {len(g)}, meas_drop p10/50/90 "
++                  f"{np.percentile([r['meas_drop'] for r in g], [10, 50, 90]).round(2)}, touch zmin "
++                  f"{np.percentile([r['touch_true_zmin'] for r in g], [10, 50, 90]).round(2)}, touch cable_f "
++                  f"{np.percentile([r['touch_cable_f'] for r in g], [10, 50, 90]).round(2)}, touch contact_f "
++                  f"{np.percentile([r['touch_contact_f'] for r in g], [10, 50, 90]).round(2)}")
++
++
++if __name__ == "__main__":
++    main(sys.argv[1])
+diff --git a/sim/scripts/pcia_tap_voids.py b/sim/scripts/pcia_tap_voids.py
+new file mode 100644
+index 0000000..abb7bab
+--- /dev/null
++++ b/sim/scripts/pcia_tap_voids.py
+@@ -0,0 +1,280 @@
++"""Why tapping voids episodes (tap-routine workstream): per-step logging of the worlds that end as simulation artifacts.
++
++One episode per world (frozen at its first end, as pcia_usb_online.py), the peck search (or a policy) with the env's
++tap localisation. A hook on env._artifacts (called inside env.step after the physics, before the reset) keeps a ring
++buffer of the last K steps of every world; when a world voids, its history is saved. At the end it prints, for the
++voided worlds, the artifact type x the phase it was in x where the plug was (true socket frame), and saves the
++histories (npz) for closer looks. It also records each tap that "sank" (the routine's in-the-opening exit) and
++whether the plug was really in the opening then.
++
++    scripts/gpu_slot.sh ./run_usb.sh python scripts/pcia_tap_voids.py --num_envs 256 --localize tap
++"""
++
++import argparse
++import dataclasses
++import json
++import os
++import sys
++import time
++
++from cable_assembly_sim.newton_usb_cable.env import CableEnvCfg, UsbCableEnv  # first: configures newton
++
++import numpy as np
++import torch
++
++from cable_assembly_sim.newton_usb.model import FACE_Z, PANEL_R, PLUG_DY, PLUG_HALF, TIP_DEPTH
++from cable_assembly_sim.pcia.contact import PlugContactWrench
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from newton_usb_cable_failures import build_cfg  # noqa: E402
++
++COLS = ("t", "t_phase", "t_j", "s_phase", "s_hand", "tip_x", "tip_y", "tip_z", "tip_r", "tilt_deg", "spring_f", "push",
++        "corner_zmin", "corner_rmin", "corner_rmax", "through_wall", "through_floor", "kicked", "nonfinite",
++        "dtarget_mm", "hand_speed", "plug_speed", "lead_mm", "bend_deg", "slid_mm", "h", "contact_f", "cable_f",
++        "plug_speed_z", "dtarget_z", "meas_zmin", "t_hm0", "true_zmin_obs", "t_cnt")
++C = {k: i for i, k in enumerate(COLS)}
++TAP_PH = {0: "tap-move", 1: "tap-descend", 2: "tap-dwell", 3: "tap-lift"}
++PECK_PH = {0: "peck-probe", 1: "peck-lift", 2: "peck-move", 3: "peck-done", 4: "handover-lift"}
++
++
++def phase_name(row):
++    tp, sp, sh = int(row[C["t_phase"]]), int(row[C["s_phase"]]), bool(row[C["s_hand"]])
++    if 0 <= tp < 4:
++        return TAP_PH[tp]
++    if sh:
++        return "handover-lift" if sp == 4 else "handover-travel"
++    return PECK_PH.get(sp, f"peck-{sp}")
++
++
++def where(row):
++    """Where the plug's tip face is, against the housing plate (r PANEL_R[0]) and the opening."""
++    if row[C["tip_r"]] < 2.5 and row[C["tip_z"]] < FACE_Z * 1e3 + 0.5:
++        return "opening"
++    lo, hi, r0 = row[C["corner_rmin"]], row[C["corner_rmax"]], PANEL_R[0] * 1e3
++    if hi < r0:
++        return "plate"
++    if lo > r0:
++        return "panel"
++    return "edge"
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--checkpoint", default="logs/pcia/d2/model_1400.pt", help="for its config (and --policy)")
++    ap.add_argument("--policy", action="store_true", help="drive with the checkpoint's policy (else the peck search)")
++    ap.add_argument("--localize", choices=("none", "tap", "register"), default="tap")
++    ap.add_argument("--taps", choices=("fixed", "legacy"), default="fixed",
++                    help="the env's tap routine: its defaults, or as before 2026-12-16 (env.LEGACY_TAPS)")
++    ap.add_argument("--guesses", type=int, default=24)
++    ap.add_argument("--iters", type=int, default=80)
++    ap.add_argument("--num_envs", type=int, default=256)
++    ap.add_argument("--episode_s", type=float, default=40.0)
++    ap.add_argument("--hist", type=int, default=40, help="steps of history kept per voided world")
++    ap.add_argument("--set", nargs="*", default=[], help="extra CableEnvCfg overrides, key=value (python literal)")
++    ap.add_argument("--seed", type=int, default=7)
++    ap.add_argument("--tag", default="")
++    ap.add_argument("--full_log", action="store_true", help="save every step of every world (n x T x cols, float16)")
++    ap.add_argument("--out", default="logs/pcia/tap_routine/voids")
++    a = ap.parse_args()
++    torch.zeros(1, device="cuda:0")  # CUDA first, before big host allocations
++    torch.manual_seed(a.seed)
++    cfg_env = json.load(open(os.path.join(os.path.dirname(os.path.abspath(a.checkpoint)), "config.json")))["env"]
++    cfg = build_cfg(cfg_env, a.num_envs)
++    cfg = dataclasses.replace(cfg, episode_s=a.episode_s)
++    if a.localize != "none":
++        from cable_assembly_sim.newton_usb_cable.env import LEGACY_TAPS
++        cfg = dataclasses.replace(cfg, tap_localize=True, pos_bounds=CableEnvCfg().pos_bounds,
++                                  **(LEGACY_TAPS if a.taps == "legacy" else {}))
++    for kv in a.set:
++        k, v = kv.split("=", 1)
++        import ast
++        cfg = dataclasses.replace(cfg, **{k: ast.literal_eval(v)})
++    env = UsbCableEnv(cfg)
++    env.cfg.noise_scale = 1.0
++    n, dev, K = env.num_envs, env.device, a.hist
++    policy = None
++    if a.policy:
++        from newton_usb_eval import load
++        policy = load(env, a.checkpoint)
++    cw = PlugContactWrench(env)
++    tr = None
++    if a.localize == "register":  # the lead's registration of the taps (scripts/pcia_usb_online.py), as there
++        from cable_assembly_sim.pcia.clearance import Clearance
++        from cable_assembly_sim.pcia.register import Registrar
++        from pcia_usb_online import TapRegistration
++        Cl = Clearance(dev, n_plug=1200, n_sock=1200)
++        tr = TapRegistration(env, Registrar(Cl, guesses=a.guesses, iters=a.iters, seed=a.seed), seed=a.seed)
++    from pcia_usb_online import tip_error
++
++    buf = torch.zeros(n, K, len(COLS), device=dev)
++    full = torch.zeros(n, env.max_episode_length, len(COLS), dtype=torch.float16, device=dev) if a.full_log else None
++    st = dict(t=0, ended=torch.zeros(n, dtype=torch.bool, device=dev), bad=torch.zeros(n, dtype=torch.bool, device=dev),
++              prev_xt=None, prev_p=None, prev_tph=None, saved={}, sunk=[],
++              solved=[])
++    corners = torch.tensor([[sx * PLUG_HALF[0], sy * PLUG_HALF[1] + PLUG_DY, -TIP_DEPTH]
++                            for sx in (-1, 1) for sy in (-1, 1)], device=dev)  # the tip face's corners, plug frame
++    orig_guard, orig_art = env._guard, env._artifacts
++
++    def guard():
++        bad = orig_guard()
++        st["bad"] = bad.clone()
++        return bad
++
++    def art():
++        r = orig_art()
++        t = st["t"]
++        Rt, pt = env.R_true, env.p_true
++        tip = pt - Rt[:, :, 2] * TIP_DEPTH
++        cw_ = pt[:, None, :] + (Rt[:, None] @ corners[None, :, :, None])[..., 0]
++        cr = torch.linalg.vector_norm(cw_[..., 0:2], dim=-1)
++        w = env._wrench()
++        Ro = env.R_obs.mT
++        push = -(Ro @ w[:, 0:3, None])[..., 0][:, 2]
++        p_xt = env.p_xt.clone()
++        dxt = torch.zeros(n, device=dev) if st["prev_xt"] is None else torch.linalg.vector_norm(p_xt - st["prev_xt"], dim=-1)
++        dxt_z = torch.zeros(n, device=dev) if st["prev_xt"] is None else (Ro @ (p_xt - st["prev_xt"])[..., None])[..., 0][:, 2]
++        vp = torch.zeros(n, 3, device=dev) if st["prev_p"] is None else (pt - st["prev_p"]) / env.step_dt
++        st["prev_xt"], st["prev_p"] = p_xt, pt.clone()
++        F, _, _, cable_f = cw()
++        if not hasattr(env, "_tip_corners"):
++            env._search_init()
++        hm, _, _ = env._meas_tip()
++        Ro_ = env.R_obs.mT
++        cz = (Ro_[:, None] @ (cw_ - env.p_obs[:, None])[..., None])[..., 0][..., 2].amin(-1)  # true corners, est. frame
++        slid, _ = env.slip_state()
++        tph = env.t_phase.float() if hasattr(env, "t_phase") else torch.full((n,), -1.0, device=dev)
++        row = torch.stack((
++            torch.full((n,), float(t), device=dev), tph,
++            env.t_j.float() if hasattr(env, "t_j") else torch.zeros(n, device=dev),
++            env.s_phase.float(), env.s_hand.float(),
++            tip[:, 0] * 1e3, tip[:, 1] * 1e3, tip[:, 2] * 1e3, torch.linalg.vector_norm(tip[:, 0:2], dim=-1) * 1e3,
++            torch.rad2deg(torch.acos(Rt[:, 2, 2].clamp(-1, 1))), torch.linalg.vector_norm(w[:, 0:3], dim=-1), push,
++            cw_[..., 2].amin(-1) * 1e3, cr.amin(-1) * 1e3, cr.amax(-1) * 1e3,
++            r[:, 0].float(), r[:, 1].float(), r[:, 2].float(), st["bad"].float(),
++            dxt * 1e3, torch.linalg.vector_norm(env._qd()[:, 0:3], dim=-1) * 1e3,
++            torch.linalg.vector_norm(vp, dim=-1) * 1e3,
++            torch.linalg.vector_norm(env.p_tgt - env.p_bel, dim=-1) * 1e3, torch.rad2deg(env.cable_bend()),
++            slid * 1e3, pt[:, 2] * 1e3, torch.linalg.vector_norm(F, dim=-1), cable_f, vp[:, 2] * 1e3, dxt_z * 1e3,
++            hm * 1e3, (env.t_hm0 * 1e3 if hasattr(env, "t_hm0") else torch.zeros(n, device=dev)), cz * 1e3,
++            env.t_cnt.float() if hasattr(env, "t_cnt") else torch.zeros(n, device=dev),
++        ), -1).nan_to_num(0.0, 1e6, -1e6)
++        buf[:, t % K] = row
++        if full is not None and t < full.shape[1]:
++            full[:, t] = row.half()
++        # The taps' "sank into the opening" exit: was the plug really in the opening?
++        if hasattr(env, "t_phase") and st["prev_tph"] is not None:
++            sank = (st["prev_tph"] < 4) & (env.t_phase >= 4) & ~env.t_solved & ~st["ended"]
++            for i in sank.nonzero(as_tuple=False).squeeze(-1).tolist():
++                st["sunk"].append(dict(world=i, t=t, tip_r=float(row[i, C["tip_r"]]), tip_z=float(row[i, C["tip_z"]]),
++                                       where=where(row[i].cpu().numpy()), tap=int(env.t_j[i])))
++            for i in (env.t_solved & ~st["ended"]).nonzero(as_tuple=False).squeeze(-1).tolist():
++                st["solved"].append(i)
++        st["prev_tph"] = env.t_phase.clone() if hasattr(env, "t_phase") else None
++        voidnow = (r.any(-1) | st["bad"]) & ~st["ended"]
++        for i in voidnow.nonzero(as_tuple=False).squeeze(-1).tolist():
++            order = [(t - K + 1 + j) % K for j in range(K)]
++            st["saved"][i] = buf[i, order].cpu().numpy()
++        return r
++
++    env._guard, env._artifacts = guard, art
++    ids = torch.arange(n, device=dev)
++    t0 = time.time()
++    with torch.inference_mode():
++        env._reset(ids)
++        env._read()
++        env._obs = env._observe(reset_ids=ids)
++        obs = env.get_observations()
++        if tr is not None:
++            if not hasattr(env, "t_phase"):
++                env._tap_init()
++            tr.reset(ids)
++        if policy is not None:
++            policy.reset()
++        err0 = tip_error(env)
++        err_loc = torch.full((n,), float("nan"), device=dev)
++        outcome = torch.zeros(n, dtype=torch.long, device=dev)  # 0 timeout, 1 seated, 2 slip failure, 3 void
++        t_loc = torch.full((n,), -1.0, device=dev)
++        steps = env.max_episode_length - 1
++        for t in range(steps):
++            st["t"] = t
++            act = policy(obs) if policy is not None else torch.zeros(n, 6, device=dev)
++            obs, _, dones, _ = env.step(act)
++            if tr is not None:
++                tr.record(cw()[0])
++            live = ~st["ended"]
++            if hasattr(env, "t_phase"):
++                just = (env.t_phase >= 4) & (t_loc < 0) & live
++                t_loc[just] = (t + 1) * env.step_dt
++                err_loc[just] = tip_error(env)[just]
++            fail = live & dones & ~env.voided & (env.episode_length_buf == 0) & (t + 1 < steps)
++            void = live & env.voided
++            outcome[fail], outcome[void] = 2, 3
++            st["ended"] |= fail | void
++            if t % 200 == 0:
++                print(f"  step {t}/{steps} ({time.time() - t0:.0f} s)", flush=True)
++        outcome[~st["ended"] & env.plug_state()[3]] = 1
++    o = outcome.cpu().numpy()
++    # The voided worlds: type x phase x place, at the void step (the last row of the history).
++    rows = []
++    for i, h in sorted(st["saved"].items()):
++        last = h[-1]
++        typ = ("nonfinite" if last[C["nonfinite"]] else "through_wall" if last[C["through_wall"]]
++               else "through_floor" if last[C["through_floor"]] else "kicked" if last[C["kicked"]] else "?")
++        rows.append(dict(world=i, t=int(last[C["t"]]), type=typ, phase=phase_name(last), where=where(last),
++                         tap_j=int(last[C["t_j"]]), tip_z=round(float(last[C["tip_z"]]), 2),
++                         tip_r=round(float(last[C["tip_r"]]), 2), corner_zmin=round(float(last[C["corner_zmin"]]), 2),
++                         tilt=round(float(last[C["tilt_deg"]]), 1), spring_f=round(float(last[C["spring_f"]]), 1),
++                         spring_f_prev=round(float(h[-2][C["spring_f"]]), 1), contact_f=round(float(last[C["contact_f"]]), 1),
++                         contact_f_prev=round(float(h[-2][C["contact_f"]]), 1),
++                         dtarget=round(float(last[C["dtarget_mm"]]), 2), plug_speed=round(float(last[C["plug_speed"]]), 0),
++                         bend=round(float(last[C["bend_deg"]]), 1)))
++    from collections import Counter
++    loc = ~torch.isnan(err_loc)
++    solved_ep = torch.zeros(n, dtype=torch.bool)
++    for s_ in st["solved"]:
++        solved_ep[s_] = True
++    res = dict(localize=a.localize, taps=a.taps if a.localize != "none" else None, policy=a.policy, n=n,
++               env_tap=dict(handoff=cfg.tap_handoff, sink=cfg.tap_sink, hold_rotation=cfg.tap_hold_rotation),
++               peck=dict(sink=cfg.peck_sink, probe_max=cfg.peck_probe_max, move=cfg.peck_move),
++               episode_s=a.episode_s, overrides=a.set,
++               seated=round(float((o == 1).mean()), 4), voided=round(float((o == 3).mean()), 4),
++               failed_slip=round(float((o == 2).mean()), 4),
++               localised_share=round(float((t_loc > 0).float().mean()), 3),
++               localisation_time_median_s=round(float(t_loc[t_loc > 0].median()), 2) if (t_loc > 0).any() else None,
++               artifact_counts=[int(x) for x in env.artifact_counts.tolist()],
++               void_by_type=dict(Counter(r["type"] for r in rows)),
++               void_by_phase=dict(Counter(r["phase"] for r in rows)),
++               void_by_where=dict(Counter(r["where"] for r in rows)),
++               void_by_type_phase_where=dict(Counter(f"{r['type']}|{r['phase']}|{r['where']}" for r in rows).most_common()),
++               sunk_taps=len(st["sunk"]), sunk_by_where=dict(Counter(s["where"] for s in st["sunk"])),
++               sunk_outcome=dict(Counter(f"{s['where']}->{['timeout', 'seated', 'slip', 'void'][o[s['world']]]}"
++                                         for s in st["sunk"])),
++               prior_lateral_tip_err_mm=round(float(err0.median()), 3),
++               localised_lateral_tip_err_mm=(dict(median=round(float(err_loc[loc].median()), 3),
++                                                  under_1mm=round(float((err_loc[loc] < 1).float().mean()), 3))
++                                             if loc.any() else None),
++               taps_solved_share=round(float(solved_ep.float().mean()), 3),
++               seated_if_solved=round(float((o[solved_ep.numpy()] == 1).mean()), 4) if solved_ep.any() else None,
++               voided_if_solved=round(float((o[solved_ep.numpy()] == 3).mean()), 4) if solved_ep.any() else None,
++               seated_if_sunk=round(float(np.mean([o[s_["world"]] == 1 for s_ in st["sunk"]])), 4) if st["sunk"] else None,
++               voided_if_sunk=round(float(np.mean([o[s_["world"]] == 3 for s_ in st["sunk"]])), 4) if st["sunk"] else None,
++               false_drops_read=int(env.t_falses.sum()) if hasattr(env, "t_falses") else None,
++               wall_s=round(time.time() - t0, 1))
++    print(json.dumps(res, indent=1), flush=True)
++    for r in rows[:60]:
++        print(r)
++    os.makedirs(a.out, exist_ok=True)
++    name = (f"{'policy' if a.policy else 'peck'}_{a.localize}{'_' + a.taps if a.localize != 'none' else ''}"
++            f"_{int(a.episode_s)}s{a.tag}_s{a.seed}")
++    json.dump(dict(summary=res, voids=rows, sunk=st["sunk"]), open(os.path.join(a.out, name + ".json"), "w"), indent=1)
++    np.savez(os.path.join(a.out, name + ".npz"), cols=np.array(COLS), outcome=o, t_loc=t_loc.cpu().numpy(),
++             err0=err0.cpu().numpy(), err_loc=err_loc.cpu().numpy(), solved=solved_ep.numpy(),
++             worlds=np.array(sorted(st["saved"])), hist=np.stack([st["saved"][i] for i in sorted(st["saved"])])
++             if st["saved"] else np.zeros((0, K, len(COLS))))
++    if full is not None:
++        np.savez_compressed(os.path.join(a.out, name + "_full.npz"), cols=np.array(COLS), full=full.cpu().numpy(), outcome=o)
++    print(f"-> {os.path.join(a.out, name)}.json", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/sim/src/cable_assembly_sim/newton_usb_cable/env.py b/sim/src/cable_assembly_sim/newton_usb_cable/env.py
+index 79e14f2..4e26582 100644
+--- a/sim/src/cable_assembly_sim/newton_usb_cable/env.py
++++ b/sim/src/cable_assembly_sim/newton_usb_cable/env.py
+@@ -29,7 +29,7 @@ import torch
+ import warp as wp
+ 
+ from cable_assembly_sim.newton_usb.env import (DomainCfg, EnvCfg, UsbNewtonEnv, quat_to_rot, rot_to_quat, rotvec_to_rot)  # first
+-from cable_assembly_sim.newton_usb.model import FACE_Z, PAD_HALF, PANEL_R, PLUG_DY, TIP_DEPTH
++from cable_assembly_sim.newton_usb.model import FACE_Z, PAD_HALF, PANEL_R, PLUG_DY, PLUG_HALF, TIP_DEPTH
+ from cable_assembly_sim.newton_bnc.env import (euler_xyz_to_rot, rot_to_euler_xyz, rot_x, rot_y, rot_z, sym, uniform,
+                                                wrap)
+ 
+@@ -168,6 +168,58 @@ class CableEnvCfg(EnvCfg):
+     tap_clear: float = 0.0015
+     tap_step: float = 0.002
+     """[m] Lateral move a step between taps, in the air."""
++    tap_handoff: str = "closed_loop"
++    """How the taps hand over to the peck search once `_tap_solve` has corrected the estimate (tap_localize only;
++    nothing else uses it). "legacy": as first written -- the search's move to the new centre starts at once from the
++    last tap, the plug still pressing on it (often on the panel by the plate's edge: dragged in contact toward the
++    1.3 mm step), and counts its offset down by the commanded steps; the target leads the plug by at most
++    max_lead (3 mm) and the plug trails through the cable, so after the long move from the last tap (up to 28 mm)
++    the offset reads 0 with the plug still 3-7 mm off the centre, and the spiral searches the wrong place
++    (pcia_usb_report.md section 4). "closed_loop": lift `handoff_lift_steps` x `handoff_lift` first, then travel at
++    that height, the target steered to the centre at up to 1 mm a step, until the believed plug is within
++    `handoff_tol` of the estimate's axis (or `handoff_max` steps), then start the spiral from the plug's measured
++    offset (as scripts/pcia_usb_online.py's LiftHandoff, which it replaces)."""
++    handoff_lift_steps: int = 7
++    handoff_lift: float = 0.0006
++    """[m a step] The hand-over's lift, net of the base push (LiftHandoff: a full +1 action over the 0.4 push)."""
++    handoff_tol: float = 0.0003
++    handoff_max: int = 80
++    peck_move: str = "counted"
++    """The peck search's move between probes. "counted" (as D1/D2 were trained): the search's offset `s_off` is
++    advanced by each commanded step (open loop; the policy's own lateral actions are not counted, so they shift
++    the spiral). "measured": the target is steered to the probe point and the move ends when the believed plug is
++    within `peck_tol` of it (or after `peck_move_max` steps), `s_off` being the plug's measured offset."""
++    peck_tol: float = 0.0005
++    peck_move_max: int = 30
++    tap_sink: str = "verified"
++    """When a tap counts as "in the opening" (tap_localize only). "legacy": the believed (hand-derived) plug dropping
++    search_sink (1 mm) during the dwell ends the localisation without a fit and the search with it -- but stepping off
++    the plate's rim (1.3 mm), a plug tilting on the face and the cable buckling under the dwell's push all read as
++    that, and the plug then pressed wherever it was for the rest of the episode (in 43% of the peck + registration
++    episodes, every void of them: docs/pcia_notes/ideas.md 1.1). "verified" (the in-hand camera's plug, as measured):
++    its tip face's lowest corner drops more than `sink_depth` below the touch while its tip has moved less than
++    `sink_lateral` sideways and its axis turned less than `sink_tilt`, or more than `sink_sure` whatever else (the
++    panel is at most ~1.7 mm below the plate's rim; the opening gives 2.8 mm to the latch, 11 to the floor). A plug
++    sliding off the rim reads up to ~3 mm along a tilted estimate's axis but moves 1-4 mm sideways; one sinking into the
++    opening moves < 1 mm (docs/pcia_notes/tap_routine.md 3.4). A drop past `sink_pend` that may still verify extends the
++    dwell by up to `sink_window` steps; otherwise the tap is read as any other (the next tap follows)."""
++    tap_hold_rotation: bool = True
++    """Zero the policy's rotation actions while the env drives the plug (the taps, the closed-loop hand-over).
++    False: as before (D2's rotations passed through the taps)."""
++    peck_sink: str = "legacy"
++    """The peck search's "in the opening": "legacy" (the believed plug sinks search_sink below its first touch; as
++    D1/D2 were trained) or "verified" (as tap_sink; a smaller drop is not "in", the probe goes on to stuck)."""
++    peck_probe_max: int = 0
++    """[steps] With > 0: a probe that has touched but neither sunk nor got stuck, and whose measured plug has not gone
++    0.3 mm deeper for this long, counts as stuck (lift, next point). 0: off (as trained)."""
++    sink_depth: float = 0.0025
++    sink_sure: float = 0.004
++    sink_lateral: float = 0.0015
++    sink_tilt: float = math.radians(8.0)
++    sink_window: int = 15
++    sink_pend: float = 0.0005
++    """[m] A tap's drop past which the dwell is extended (by up to sink_window steps) to see whether it verifies: real
++    sinks go down ~0.25 mm a step, 1.1-2.8 mm by the dwell's 6th step."""
+     search_spacing: float = 0.0015
+     search_touch: float = 1.0
+     """[N] A probe's touch: its height then is what sinking (into the opening, through a latch) is measured from."""
+@@ -195,6 +247,10 @@ class CableEnvCfg(EnvCfg):
+     it to 0.09 mm and 0.1 deg under 14 N."""
+ 
+ 
++LEGACY_TAPS = dict(tap_handoff="legacy", tap_sink="legacy", tap_hold_rotation=False)
++"""CableEnvCfg overrides that give the tap routine as it was before 2026-12-16 (docs/pcia_notes/tap_routine.md)."""
++
++
+ def grasp_tf(y, z, rx, rz):
+     """(R, p) of a 4-DOF grasp offset in the cable frame (plug-aligned axes, z up the cable)."""
+     zero = torch.zeros_like(y)
+@@ -434,18 +490,49 @@ class UsbCableEnv(UsbNewtonEnv):
+ 
+     def _search_init(self):
+         n, dev = self.num_envs, self.device
+-        self.s_phase = torch.zeros(n, dtype=torch.long, device=dev)  # 0 probe, 1 lift, 2 move, 3 done
++        self.s_phase = torch.zeros(n, dtype=torch.long, device=dev)  # 0 probe, 1 lift, 2 move, 3 done, 4 hand-over lift
++        self.s_hand = torch.zeros(n, dtype=torch.bool, device=dev)  # in the taps' hand-over (tap_handoff closed_loop)
+         self.s_cnt = torch.zeros(n, dtype=torch.long, device=dev)
+         self.s_contact = torch.zeros(n, dtype=torch.long, device=dev)
+         self.s_k = torch.zeros(n, dtype=torch.long, device=dev)
+         self.s_h0 = torch.zeros(n, device=dev)
+         self.s_touched = torch.zeros(n, dtype=torch.bool, device=dev)
+         self.s_off = torch.zeros(n, 2, device=dev)  # the search's own lateral offset [mm], observed socket frame
++        # The measured plug at a probe's first touch (peck_sink "verified", peck_probe_max): its tip's lowest corner
++        # height, its axis; the deepest drop since, and the steps since that last deepened.
++        self.s_hm0 = torch.zeros(n, device=dev)
++        self.s_ax0 = torch.zeros(n, 3, device=dev)
++        self.s_best = torch.zeros(n, device=dev)
++        self.s_stall = torch.zeros(n, dtype=torch.long, device=dev)
++        self.s_xy0 = torch.zeros(n, 2, device=dev)
++        self.s_lat = torch.zeros(n, device=dev)
++        self._tip_corners = torch.tensor([[sx * PLUG_HALF[0], PLUG_DY + sy * PLUG_HALF[1], -TIP_DEPTH]
++                                          for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)], device=dev)
+         k = torch.arange(self.cfg.search_max + 1, device=dev, dtype=torch.float32)
+         c = self.cfg.search_spacing * 1e3 / math.sqrt(math.pi)  # Vogel spiral: one point per spacing^2
+         ang = k * math.pi * (3.0 - math.sqrt(5.0))
+         self.s_pts = torch.stack((c * k.sqrt() * torch.cos(ang), c * k.sqrt() * torch.sin(ang)), -1)
+ 
++    def _meas_tip(self):
++        """The plug as the in-hand camera measures it (biased by the grasp's knowledge error, as the policy sees it),
++        in the observed socket's frame: its tip face's lowest corner's height [m], its axis (n, 3), its tip face's
++        centre's x, y [m] (n, 2)."""
++        R_m = self.R_true @ self.R_D
++        p_m = self.p_true + (self.R_true @ self.p_D[..., None])[..., 0]
++        Ro = self.R_obs.mT
++        pts = p_m[:, None] + (R_m[:, None] @ self._tip_corners[None, :, :, None])[..., 0]
++        rel = (Ro[:, None] @ (pts - self.p_obs[:, None])[..., None])[..., 0]
++        return rel[..., 2].amin(-1), (Ro @ R_m[:, :, 2:3])[..., 0], rel[..., 0:2].mean(1)
++
++    def _sunk_verified(self, drop, lat, turn):
++        """In the opening (tap_sink / peck_sink "verified"): see CableEnvCfg.tap_sink."""
++        cfg = self.cfg
++        return (drop > cfg.sink_sure) | ((drop > cfg.sink_depth) & (lat < cfg.sink_lateral) & (turn < cfg.sink_tilt))
++
++    @staticmethod
++    def _turn(ax, ax0):
++        return torch.acos((ax * ax0).sum(-1).clamp(-1.0, 1.0))
++
+     def _apply_action(self, a):
+         cfg = self.cfg
+         if cfg.search:
+@@ -468,6 +555,12 @@ class UsbCableEnv(UsbNewtonEnv):
+         J = 1 + R * self.cfg.tap_bisect
+         self.t_pts = torch.zeros(n, J, 3, device=dev)  # tap x, y (obs frame), height
+         self.t_on = torch.zeros(n, J, dtype=torch.bool, device=dev)
++        self.t_solved = torch.zeros(n, dtype=torch.bool, device=dev)  # localised this step (set in _tap)
++        self.t_hm0 = torch.zeros(n, device=dev)  # tap_sink "verified": the measured plug at the touch
++        self.t_ax0 = torch.zeros(n, 3, device=dev)
++        self.t_xy0 = torch.zeros(n, 2, device=dev)
++        self.t_lat = torch.zeros(n, device=dev)  # how far its tip has moved sideways since
++        self.t_falses = torch.zeros(n, dtype=torch.long, device=dev)  # drops read as taps, not "in" (this episode)
+         ang = torch.arange(R, device=dev, dtype=torch.float32) * (2 * math.pi / R) + math.pi / 2
+         self.t_u = torch.stack((torch.cos(ang), torch.sin(ang)), -1)  # (R, 2)
+ 
+@@ -482,6 +575,7 @@ class UsbCableEnv(UsbNewtonEnv):
+         self.t_hi[ids] = self.cfg.tap_reach
+         self.t_pts[ids] = 0.0
+         self.t_on[ids] = False
++        self.t_falses[ids] = 0
+ 
+     def _tap(self, a, z_b, push, xy_t, z_t):
+         """The tap localisation's step (worlds with t_phase < 4); returns the action and the worlds it drove."""
+@@ -492,6 +586,8 @@ class UsbCableEnv(UsbNewtonEnv):
+         act = self.t_phase < 4
+         if not bool(act.any()):
+             return a, act
++        if cfg.tap_hold_rotation:
++            a[:, 3:6] = torch.where(act[:, None], torch.zeros_like(a[:, 3:6]), a[:, 3:6])
+         j = self.t_j.clamp(max=J - 1)
+         k = ((j - 1).clamp(min=0) // B).clamp(max=R - 1)
+         mid = 0.5 * (self.t_lo.gather(1, k[:, None]) + self.t_hi.gather(1, k[:, None]))[:, 0]
+@@ -516,6 +612,13 @@ class UsbCableEnv(UsbNewtonEnv):
+         touch = de & (push > cfg.search_touch)  # (the slow descent keeps the free-air spring force well under it)
+         self.t_zprev = z_b
+         self.t_h0 = torch.where(touch, z_b, self.t_h0)
++        if cfg.tap_sink == "verified":
++            hm, ax, xy = self._meas_tip()
++            self.t_hm0 = torch.where(touch, hm, self.t_hm0)
++            self.t_ax0 = torch.where(touch[:, None], ax, self.t_ax0)
++            self.t_xy0 = torch.where(touch[:, None], xy, self.t_xy0)
++            self.t_lat = torch.where(touch, torch.zeros_like(self.t_lat),
++                                     torch.maximum(self.t_lat, torch.linalg.vector_norm(xy - self.t_xy0, dim=-1)))
+         ph = torch.where(touch, torch.full_like(ph, 2), ph)
+         self.t_cnt = torch.where(touch, torch.zeros_like(self.t_cnt), self.t_cnt)
+         # Dwell a moment under a light push; then read the height.
+@@ -523,8 +626,18 @@ class UsbCableEnv(UsbNewtonEnv):
+         a[:, 0:2] = torch.where(dw[:, None], torch.zeros_like(a[:, 0:2]), a[:, 0:2])
+         a[:, 2] = torch.where(dw, torch.full_like(a[:, 2], -0.5), a[:, 2])  # to the 5 N cap: through a latch
+         self.t_cnt = torch.where(dw, self.t_cnt + 1, self.t_cnt)
+-        sunk = dw & (self.t_h0 - z_b > cfg.search_sink)
+-        read = (dw & (self.t_cnt >= 6)) | sunk
++        if cfg.tap_sink == "verified":
++            # In the opening only if the measured plug's tip went deeper than the rim's step, upright; a smaller drop
++            # extends the dwell to see it deepen, else it is read as a tap (the rim's edge, a tilt, the cable's give).
++            drop, turn = self.t_hm0 - hm, self._turn(ax, self.t_ax0)
++            sunk = dw & self._sunk_verified(drop, self.t_lat, turn)
++            may = (self.t_lat < cfg.sink_lateral) & (turn < cfg.sink_tilt)
++            pend = dw & ~sunk & (drop > cfg.sink_pend) & may & (self.t_cnt < 6 + cfg.sink_window)
++            read = (dw & (self.t_cnt >= 6) & ~pend) | sunk
++            self.t_falses = self.t_falses + (read & ~sunk & (drop > cfg.search_sink)).long()
++        else:
++            sunk = dw & (self.t_h0 - z_b > cfg.search_sink)
++            read = (dw & (self.t_cnt >= 6)) | sunk
+         # In the opening on a tap: localisation and search over.
+         ph = torch.where(sunk, torch.full_like(ph, 4), ph)
+         if bool(sunk.any()):
+@@ -550,6 +663,7 @@ class UsbCableEnv(UsbNewtonEnv):
+             if len(fin):
+                 self._tap_solve(fin)
+                 ph[fin] = 4
++                self.t_solved[fin] = True  # _search hands them over (tap_handoff); after _tap_solve, whoever set it
+         # Lift clear, then move on.
+         lf = act & (self.t_phase == 3)
+         a[:, 0:2] = torch.where(lf[:, None], torch.zeros_like(a[:, 0:2]), a[:, 0:2])
+@@ -621,14 +735,27 @@ class UsbCableEnv(UsbNewtonEnv):
+             rel = (Ro_ @ (self.p_tgt - self.p_obs)[..., None])[..., 0]
+             z_b0 = (Ro_ @ (self.p_bel - self.p_obs)[..., None])[..., 0][:, 2]
+             push0 = -(Ro_ @ self._wrench()[:, 0:3, None])[..., 0][:, 2]
++            self.t_solved = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+             a, tapping = self._tap(a, z_b0, push0, rel[:, 0:2], rel[:, 2])
+-            if bool(tapping.all()):
+-                return a
+-            keep = a.clone()
+-            a = self._peck(a)
+-            return torch.where(tapping[:, None], keep, a)
++            if not bool(tapping.all()):
++                keep = a.clone()
++                a = self._peck(a)
++                a = torch.where(tapping[:, None], keep, a)
++            if self.cfg.tap_handoff == "closed_loop" and bool(self.t_solved.any()):
++                self._handoff_start(self.t_solved)  # from the next step (this one's action was the last tap's)
++            return a
+         return self._peck(a)
+ 
++    def _handoff_start(self, m):
++        """Hand the worlds `m`, just localised (`_tap_solve`, or whatever replaced it, has set the new estimate), over
++        to the peck search the closed-loop way (CableEnvCfg.tap_handoff): lift (s_phase 4), travel to the spiral's
++        centre in closed loop (s_phase 2 with s_hand), then probe from the plug's measured offset."""
++        self.s_phase = torch.where(m, torch.full_like(self.s_phase, 4), self.s_phase)
++        self.s_hand = self.s_hand | m
++        for t in (self.s_cnt, self.s_k, self.s_contact):
++            t[m] = 0
++        self.s_touched = self.s_touched & ~m
++
+     def _peck(self, a):
+         cfg = self.cfg
+         mm = cfg.pos_scale * 1e3  # mm per action unit
+@@ -642,11 +769,31 @@ class UsbCableEnv(UsbNewtonEnv):
+         first = light & ~self.s_touched
+         self.s_touched = self.s_touched | light
+         self.s_h0 = torch.where(first, z_b, self.s_h0)  # the height at this probe's first touch
+-        sunk = probe & self.s_touched & (self.s_h0 - z_b > cfg.search_sink)
++        verify, timeout = cfg.peck_sink == "verified", cfg.peck_probe_max > 0
++        if verify or timeout:  # the measured plug (the in-hand camera) since this probe's first touch
++            hm, ax, xy = self._meas_tip()
++            self.s_hm0 = torch.where(first, hm, self.s_hm0)
++            self.s_ax0 = torch.where(first[:, None], ax, self.s_ax0)
++            self.s_xy0 = torch.where(first[:, None], xy, self.s_xy0)
++            self.s_lat = torch.where(first, torch.zeros_like(self.s_lat),
++                                     torch.maximum(self.s_lat, torch.linalg.vector_norm(xy - self.s_xy0, dim=-1)))
++            drop = self.s_hm0 - hm
++        if verify:  # in the opening: as tap_sink "verified"
++            sunk = probe & self.s_touched & self._sunk_verified(drop, self.s_lat, self._turn(ax, self.s_ax0))
++        else:
++            sunk = probe & self.s_touched & (self.s_h0 - z_b > cfg.search_sink)
+         touching = probe & (push > cfg.search_force)
+         self.s_contact = torch.where(touching, self.s_contact + 1, torch.zeros_like(self.s_contact))
+         ph = torch.where(sunk, torch.full_like(ph, 3), ph)
+         stuck = touching & ~sunk & (self.s_contact >= cfg.search_dwell)
++        if timeout:  # pressing without getting deeper for peck_probe_max steps: as stuck
++            self.s_best = torch.where(first, torch.zeros_like(self.s_best), self.s_best)
++            self.s_stall = torch.where(first, torch.zeros_like(self.s_stall), self.s_stall)
++            deeper = drop > self.s_best + 0.0003
++            self.s_best = torch.where(probe & deeper, drop, self.s_best)
++            on = probe & self.s_touched & ~sunk
++            self.s_stall = torch.where(on & ~deeper, self.s_stall + 1, torch.where(on, 0, self.s_stall))
++            stuck = stuck | (on & (self.s_stall >= cfg.peck_probe_max))
+         self.s_k = torch.where(stuck, self.s_k + 1, self.s_k)
+         ph = torch.where(stuck & (self.s_k > cfg.search_max), torch.full_like(ph, 3), ph)
+         go = stuck & (self.s_k <= cfg.search_max)
+@@ -659,6 +806,18 @@ class UsbCableEnv(UsbNewtonEnv):
+         lift = ph == 1
+         a[:, 2] = torch.where(lift, torch.full_like(a[:, 2], cfg.search_lift * 1e3 / mm), a[:, 2])
+         to_move = lift  # the next step moves
++        # The taps' hand-over (tap_handoff "closed_loop", s_phase 4): rise clear of the last tap first, no lateral
++        # motion (the lateral action is the env's here, as in the taps), then travel (s_phase 2, s_hand).
++        hl = ph == 4
++        if cfg.tap_hold_rotation and bool(self.s_hand.any()):  # the hand-over drives the plug: no policy rotations
++            a[:, 3:6] = torch.where(self.s_hand[:, None], torch.zeros_like(a[:, 3:6]), a[:, 3:6])
++        if bool(hl.any()):
++            a[:, 0:2] = torch.where(hl[:, None], torch.zeros_like(a[:, 0:2]), a[:, 0:2])
++            a[:, 2] = torch.where(hl, torch.full_like(a[:, 2], cfg.handoff_lift * 1e3 / mm), a[:, 2])
++            self.s_cnt = torch.where(hl, self.s_cnt + 1, self.s_cnt)
++            lifted = hl & (self.s_cnt >= cfg.handoff_lift_steps)
++            self.s_cnt = torch.where(lifted, torch.zeros_like(self.s_cnt), self.s_cnt)
++            to_move = to_move | lifted
+         # Move: toward the probe point, 1 mm a step, holding height.
+         move = ph == 2
+         tgt = self.s_pts[self.s_k.clamp(max=cfg.search_max)]
+@@ -666,10 +825,30 @@ class UsbCableEnv(UsbNewtonEnv):
+         dn = torch.linalg.vector_norm(d, dim=-1, keepdim=True)
+         step = d * (1.0 / dn.clamp_min(1e-9)).clamp(max=1.0) * dn.clamp(max=1.0)
+         step = torch.where(move[:, None], step, torch.zeros_like(step))
+-        a[:, 0:2] = a[:, 0:2] + step / mm
++        # Closed-loop moves (the hand-over's; every move with peck_move "measured"): the target steered to the probe
++        # point (up to 1 mm a step), arrived once the believed plug is there; s_off is then its measured offset.
++        meas = move & (self.s_hand | (cfg.peck_move == "measured"))
++        if bool(meas.any()):
++            rel_t = (Ro @ (self.p_tgt - self.p_obs)[..., None])[..., 0][:, 0:2] * 1e3  # the target [mm]
++            rel_b = (Ro @ (self.p_bel - self.p_obs)[..., None])[..., 0][:, 0:2] * 1e3  # the believed plug [mm]
++            d_m = tgt - rel_t
++            step_m = d_m * (1.0 / torch.linalg.vector_norm(d_m, dim=-1, keepdim=True).clamp_min(1e-9)).clamp(max=1.0)
++            step = torch.where(meas[:, None], step_m, step)
++            own = meas & self.s_hand  # the hand-over's action replaces the lateral action; a search's adds to it
++            a[:, 0:2] = torch.where(own[:, None], step / mm, a[:, 0:2] + step / mm)
++        else:
++            a[:, 0:2] = a[:, 0:2] + step / mm
+         a[:, 2] = torch.where(move, torch.zeros_like(a[:, 2]), a[:, 2])
+         self.s_off = self.s_off + step
+         arrived = move & (dn[:, 0] <= 1.0)
++        if bool(meas.any()):
++            self.s_cnt = torch.where(meas, self.s_cnt + 1, self.s_cnt)
++            tol = torch.where(self.s_hand, cfg.handoff_tol, cfg.peck_tol) * 1e3
++            cap = torch.where(self.s_hand, cfg.handoff_max, cfg.peck_move_max)
++            got = meas & ((torch.linalg.vector_norm(tgt - rel_b, dim=-1) <= tol) | (self.s_cnt >= cap))
++            arrived = torch.where(meas, got, arrived)
++            self.s_off = torch.where(meas[:, None], rel_b, self.s_off)  # where the plug is, not what was commanded
++            self.s_hand = self.s_hand & ~got
+         ph = torch.where(to_move, torch.full_like(ph, 2), ph)
+         ph = torch.where(arrived, torch.zeros_like(ph), ph)
+         self.s_contact = torch.where(arrived, torch.zeros_like(self.s_contact), self.s_contact)
+@@ -877,6 +1056,7 @@ class UsbCableEnv(UsbNewtonEnv):
+                 t[ids] = 0
+             self.s_h0[ids] = 0.0
+             self.s_touched[ids] = False
++            self.s_hand[ids] = False
+             self.s_off[ids] = 0.0
+         self._tap_reset(ids)
+         self.episode_length_buf[ids] = 0
+@@ -994,4 +1174,5 @@ class UsbCableEnv(UsbNewtonEnv):
+         return {k_: v.detach().cpu().numpy() for k_, v in out.items()}
+ 
+ 
+-__all__ = ["CableDomainCfg", "CableEnvCfg", "CableErrorCfg", "GraspControlCfg", "UsbCableEnv", "quat_to_rot"]
++__all__ = ["CableDomainCfg", "CableEnvCfg", "CableErrorCfg", "GraspControlCfg", "LEGACY_TAPS", "UsbCableEnv",
++           "quat_to_rot"]
+diff --git a/sim/tests/test_tap_handoff.py b/sim/tests/test_tap_handoff.py
+new file mode 100644
+index 0000000..80b1a87
+--- /dev/null
++++ b/sim/tests/test_tap_handoff.py
+@@ -0,0 +1,70 @@
++"""The env's tap-to-search hand-over (CableEnvCfg.tap_handoff, newton_usb_cable/env.py): with the closed-loop hand-over
++a world whose socket estimate is exact once its taps end seats soon after. The taps' fit (`_tap_solve`) is replaced by
++a perfect one (the true socket), and the grasp's knowledge error is off, so after the solve the only thing between
++the plug and the opening is the hand-over itself: the old one (no lift, an open-loop move) left most such worlds
++searching the wrong place (pcia_usb_report.md section 4; docs/pcia_notes/tap_routine.md). GPU; needs the USDs from
++scripts/build_usb.py (McMaster's CAD, gitignored) -- skipped without them.
++
++    ./run_usb.sh python -m pytest tests/test_tap_handoff.py -s
++"""
++
++import pytest
++import torch
++
++from cable_assembly_sim.newton_usb.model import PLUG_USD, SOCKET_USD
++
++pytestmark = pytest.mark.skipif(not (PLUG_USD.exists() and SOCKET_USD.exists()),
++                                reason="run scripts/build_usb.py first (McMaster CAD)")
++
++
++def run_exact(handoff: str, n: int = 32, episode_s: float = 25.0, seed: int = 0, bisect: int = 2):
++    """One episode per world: taps (1 + 3 x `bisect`), an exact fit, the hand-over, the peck search. Returns per world
++    (time of the solve [s] or -1 if a tap sank into the opening first, time seated [s] or -1, ended early (void or
++    grasp failure) before seating)."""
++    from cable_assembly_sim.newton_usb_cable.env import CableEnvCfg, CableErrorCfg, UsbCableEnv
++
++    torch.manual_seed(seed)
++    errors = CableErrorCfg(grasp_y=0.0, grasp_z=0.0, grasp_rot_deg=0.0, grasp_roll_deg=0.0)
++    cfg = CableEnvCfg(num_envs=n, episode_s=episode_s, noise_scale=1.0, errors=errors, tap_localize=True,
++                      tap_handoff=handoff, tap_bisect=bisect)
++    env = UsbCableEnv(cfg)
++    dev = env.device
++
++    def exact(ids):  # as _tap_solve leaves the search, with the true socket (the world frame) as the estimate
++        R_new = torch.eye(3, device=dev).expand(len(ids), 3, 3)
++        p_new = torch.zeros(len(ids), 3, device=dev)
++        env.R_tgt[ids] = R_new @ (env.R_obs[ids].mT @ env.R_tgt[ids])
++        env.R_obs[ids], env.p_obs[ids] = R_new, p_new
++        env.s_off[ids] = (env.p_tgt[ids] - p_new)[:, 0:2] * 1e3
++        env.s_k[ids], env.s_phase[ids], env.s_contact[ids] = 0, 2, 0
++        env.s_touched[ids] = False
++
++    env._tap_solve = exact
++    ids = torch.arange(n, device=dev)
++    t_solve = torch.full((n,), -1.0, device=dev)
++    t_seat = torch.full((n,), -1.0, device=dev)
++    ended = torch.zeros(n, dtype=torch.bool, device=dev)
++    zero = torch.zeros(n, 6, device=dev)
++    with torch.inference_mode():
++        env._reset(ids)
++        env._read()
++        env._obs = env._observe(reset_ids=ids)
++        for t in range(env.max_episode_length - 1):
++            _, _, dones, _ = env.step(zero)
++            now = (t + 1) * env.step_dt
++            t_solve[env.t_solved & (t_solve < 0) & ~ended] = now
++            seated = env.plug_state()[3] & ~ended
++            t_seat[seated & (t_seat < 0)] = now
++            ended |= dones & (t_seat < 0)
++    env.close() if hasattr(env, "close") else None
++    return t_solve.cpu(), t_seat.cpu(), ended.cpu()
++
++
++def test_exact_estimate_seats_soon_after_the_taps():
++    t_solve, t_seat, ended = run_exact("closed_loop")
++    solved = t_solve > 0
++    assert solved.sum() >= 20  # most worlds tap all the way (a few sink into the opening on the first tap)
++    soon = solved & (t_seat > 0) & (t_seat - t_solve < 6.0)
++    print(f"solved {int(solved.sum())}, seated within 6 s {int(soon.sum())}, "
++          f"median {float((t_seat - t_solve)[solved & (t_seat > 0)].median()):.2f} s, ended early {int(ended.sum())}")
++    assert soon.sum() >= 0.85 * solved.sum()

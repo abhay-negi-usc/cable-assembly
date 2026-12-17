@@ -1,5 +1,7 @@
 # PCIA-CAD on the cable-held USB-A insertion: contact modes and contact registration
 
+**To continue this work, start with `pcia_cable_handoff.md`.**
+
 Date: 2026-12-16. Branch `RL-sim-testing`. The plan this follows is the "PCIA-CAD for cable assembly" reference doc
 (claude.ai); the method is the RCIM paper's (`rcim-assembly-paper/latex/sections/methodology.tex`, its reproduce
 package `reproduce/pcia/`). Read `usb_cable_handoff.md` first for the env.

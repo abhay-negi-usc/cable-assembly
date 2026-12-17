@@ -1,4 +1,7 @@
-# PCIA on the cable task: handoff (start here)
+# PCIA on the cable task: working log
+
+**To continue the investigation, start with `pcia_cable_handoff.md`** (state, setup, what is incomplete and how to
+complete it). This file is the working log kept while several agents ran in parallel.
 
 Living document: whoever works on this updates it as they go, so that another agent can pick up. Last update: see
 the "Log" at the end. Results so far are in `pcia_usb_report.md`; the method is the RCIM paper's
@@ -35,13 +38,9 @@ implementation plan" (https://claude.ai/artifact/NHAEsDbuSnB9VznAnUK3tN).
 
 ## PAUSED 2026-12-16 ~16:45: the machine was handed back for robot-cell testing
 
-All PCIA jobs and agents were stopped at the user's request (nothing of ours runs; GPU free). Committed on
-`RL-sim-testing` (2026-12-16): the `pcia` package (not `register_v2.py`), the scripts that produced the reported results,
-`gpu_slot.sh`, `tests/test_pcia.py`, these docs and notes; checked to import and pass the CPU tests against the
-committed `env.py`. **Left uncommitted** (unverified or unfinished): `newton_usb_cable/env.py` (tap-routine's +193
-lines) with `tests/test_tap_handoff.py` and `scripts/pcia_tap_{bitcheck,voids,sinks}.py`; `pcia/register_v2.py`,
-`scripts/pcia_usb_register_eval2.py`, `scripts/pcia_cable_sensor*.py` (drafts, never run); `scripts/pcia_bnc_sweeps.py`
-(untested: the BNC CAD is missing). `pcia_usb_online.py` works with or without the uncommitted env flags.
+All PCIA jobs and agents were stopped at the user's request (nothing of ours runs; GPU free). Committed on `RL-sim-testing` (2026-12-16, two commits): everything except the env change, which is in
+`docs/pcia_wip/tap_routine.patch` (with its test and tools; NOT applied, see `pcia_cable_handoff.md` item 1); the
+drafts are committed and marked DRAFT / PARTIAL / UNTESTED at the top of each file. `pcia_usb_online.py` works with or without the uncommitted env flags.
 Data since the first sync is only local in `sim/logs/pcia/` (not yet rsynced to the external drive: run
 `ionice -c3 rsync -a --exclude d2 sim/logs/pcia/ /media/rp/Elements1/abhay_ws/cable-assembly/pcia/` when the PC is
 free). Where each workstream stopped, and how to resume:
